@@ -1,5 +1,7 @@
 'use client'
 
+import type { FormProps } from '@payloadcms/ui'
+
 import { useLexicalComposerContext } from '@lexical/react/LexicalComposerContext'
 import { useLexicalEditable } from '@lexical/react/useLexicalEditable'
 import { getTranslation } from '@payloadcms/translations'
@@ -11,7 +13,7 @@ import {
   ErrorPill,
   Form,
   formatDrawerSlug,
-  MoreIcon,
+  MoreButton,
   Pill,
   Popup,
   PopupList,
@@ -22,9 +24,9 @@ import {
   useDocumentInfo,
   useEditDepth,
   useFormSubmitted,
+  useOperation,
   useServerFunctions,
   useTranslation,
-  XIcon,
 } from '@payloadcms/ui'
 import { abortAndIgnore } from '@payloadcms/ui/shared'
 import { $getNodeByKey, $getRoot, SKIP_DOM_SELECTION_TAG } from 'lexical'
@@ -34,7 +36,7 @@ import {
   type CollapsedPreferences,
   type FormState,
 } from 'payload'
-import { deepCopyObjectSimpleWithoutReactComponents, reduceFieldsToValues } from 'payload/shared'
+import { deepCopyObjectSimpleWithoutReactComponents, getDataFromFormState } from 'payload/shared'
 import React, { useCallback, useEffect, useMemo, useRef } from 'react'
 import { v4 as uuid } from 'uuid'
 
@@ -49,6 +51,8 @@ import {
   useDrawerSubmit,
 } from '../../../../utilities/fieldsDrawer/useDrawerSubmit.js'
 import { useLexicalDrawer } from '../../../../utilities/fieldsDrawer/useLexicalDrawer.js'
+import { mergeNodeFields } from '../../../../utilities/mergeNodeFields.js'
+import { getCachedFormStateIfDataMatches } from '../getCachedFormStateIfDataMatches.js'
 import { $isBlockNode } from '../nodes/BlocksNode.js'
 import {
   type BlockCollapsibleWithErrorProps,
@@ -56,7 +60,6 @@ import {
   useBlockComponentContext,
 } from './BlockContent.js'
 import { BlockReordering } from './BlockReordering/index.js'
-import { removeEmptyArrayValues } from './removeEmptyArrayValues.js'
 
 export type BlockComponentProps<TFormData extends Record<string, unknown> = BlockFields> = {
   /**
@@ -103,7 +106,6 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
   } = useEditorConfigContext()
 
   const { fields: parentDocumentFields } = useDocumentForm()
-  const onChangeAbortControllerRef = useRef(new AbortController())
   const editDepth = useEditDepth()
   const [errorCount, setErrorCount] = React.useState(0)
 
@@ -121,6 +123,7 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
   const { getDocPreferences, setDocFieldPreferences } = useDocumentInfo()
   const [editor] = useLexicalComposerContext()
   const isEditable = useLexicalEditable()
+  const operation = useOperation()
 
   const blockType = formData.blockType
 
@@ -141,35 +144,32 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
 
   const [initialState, setInitialState] = React.useState<false | FormState | undefined>(() => {
     // Initial form state that was calculated server-side. May have stale values
-    const cachedFormState = initialLexicalFormState?.[formData.id]?.formState
+    const cachedState = initialLexicalFormState?.[formData.id]
+    const cachedFormState = cachedState?.formState
     if (!cachedFormState) {
       return false
     }
 
-    // Merge current formData values into the cached form state
-    // This ensures that when the component remounts (e.g., due to view changes), we don't lose user edits
-    const mergedState = Object.fromEntries(
-      Object.entries(cachedFormState).map(([fieldName, fieldState]) => [
-        fieldName,
-        fieldName in formData
-          ? {
-              ...fieldState,
-              initialValue: formData[fieldName],
-              value: formData[fieldName],
-            }
-          : fieldState,
-      ]),
-    )
-
-    // Manually add blockName, as it's not part of cachedFormState
-    mergedState.blockName = {
-      initialValue: formData.blockName,
-      passesCondition: true,
-      valid: true,
-      value: formData.blockName,
+    const matchingCachedState = getCachedFormStateIfDataMatches({
+      cachedFormState,
+      cachedSchemaPath: cachedState.schemaPath,
+      currentSchemaPath: schemaFieldsPath,
+      formData,
+    })
+    if (!matchingCachedState) {
+      return false
     }
 
-    return mergedState
+    // Manually add blockName, as it's not part of cachedFormState
+    return {
+      ...matchingCachedState,
+      blockName: {
+        initialValue: formData.blockName,
+        passesCondition: true,
+        valid: true,
+        value: formData.blockName,
+      },
+    }
   })
 
   const hasMounted = useRef(false)
@@ -217,7 +217,7 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
           isEditor={true}
           isJSXConverter={false}
           nodeKey={nodeKey}
-          // eslint-disable-next-line react-compiler/react-compiler -- intentionally passed as a prop for custom block components to call
+          // eslint-disable-next-line react-hooks/hooks -- intentionally passed as a prop for custom block components to call
           useBlockComponentContext={useBlockComponentContext}
         />
       )
@@ -234,7 +234,7 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
           isEditor={true}
           isJSXConverter={false}
           nodeKey={nodeKey}
-          // eslint-disable-next-line react-compiler/react-compiler -- intentionally passed as a prop for custom block components to call
+          // eslint-disable-next-line react-hooks/hooks -- intentionally passed as a prop for custom block components to call
           useBlockComponentContext={useBlockComponentContext}
         />
       )
@@ -258,12 +258,10 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
         data: formData,
         docPermissions: { fields: true },
         docPreferences: await getDocPreferences(),
-        documentFormState: deepCopyObjectSimpleWithoutReactComponents(parentDocumentFields, {
-          excludeFiles: true,
-        }),
+        documentFormState: parentDocumentFields,
         globalSlug,
         initialBlockData: formData,
-        operation: 'update',
+        operation,
         readOnly: !isEditable,
         renderAllFields: true,
         schemaPath: schemaFieldsPath,
@@ -278,17 +276,16 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
           value: formData.blockName,
         }
 
-        const newFormStateData: BlockFields = reduceFieldsToValues(
-          deepCopyObjectSimpleWithoutReactComponents(state, { excludeFiles: true }),
-          true,
-        ) as BlockFields
-
         // Things like default values may come back from the server => update the node with the new data
         editor.update(
           () => {
             const node = $getNodeByKey(nodeKey)
             if (node && $isBlockNode(node)) {
-              const newData = newFormStateData
+              const newData = mergeNodeFields({
+                currentFields: node.getFields(),
+                formState: state,
+              })
+
               newData.blockType = blockType
 
               node.setFields(newData, true)
@@ -330,6 +327,7 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
     collectionSlug,
     globalSlug,
     getDocPreferences,
+    operation,
     parentDocumentFields,
     blockType,
     clientBlock,
@@ -341,45 +339,14 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
 
   const { i18n, t } = useTranslation<object, string>()
 
-  const onChange = useCallback(
-    async ({ formState: prevFormState, submit }: { formState: FormState; submit?: boolean }) => {
-      abortAndIgnore(onChangeAbortControllerRef.current)
-
-      const controller = new AbortController()
-      onChangeAbortControllerRef.current = controller
-
-      const { state: newFormState } = await getFormState({
-        id,
-        collectionSlug,
-        docPermissions: {
-          fields: true,
-        },
-        docPreferences: await getDocPreferences(),
-        documentFormState: deepCopyObjectSimpleWithoutReactComponents(parentDocumentFields, {
-          excludeFiles: true,
-        }),
-        formState: prevFormState,
-        globalSlug,
-        initialBlockFormState: prevFormState,
-        operation: 'update',
-        readOnly: !isEditable,
-        renderAllFields: submit ? true : false,
-        schemaPath: schemaFieldsPath,
-        signal: controller.signal,
-      })
-
-      if (!newFormState) {
-        return prevFormState
-      }
-
+  const applyServerState = useCallback(
+    (newFormState: FormState, prevFormState: FormState) => {
       if (prevFormState.blockName) {
         newFormState.blockName = prevFormState.blockName
       }
 
-      const newFormStateData: BlockFields = reduceFieldsToValues(
-        removeEmptyArrayValues({
-          fields: deepCopyObjectSimpleWithoutReactComponents(newFormState, { excludeFiles: true }),
-        }),
+      const newFormStateData = getDataFromFormState(
+        deepCopyObjectSimpleWithoutReactComponents(newFormState, { excludeFiles: true }),
         true,
       ) as BlockFields
 
@@ -398,49 +365,26 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
           { tag: SKIP_DOM_SELECTION_TAG },
         )
       }, 0)
-
-      if (submit) {
-        if (!CustomLabelFromProps) {
-          setCustomLabel(newFormState._components?.customComponents?.BlockLabel ?? undefined)
-        }
-        if (!CustomBlockFromProps) {
-          setCustomBlock(newFormState._components?.customComponents?.Block ?? undefined)
-        }
-
-        let rowErrorCount = 0
-        for (const formField of Object.values(newFormState)) {
-          if (formField?.valid === false) {
-            rowErrorCount++
-          }
-        }
-        setErrorCount(rowErrorCount)
-      }
-
-      return newFormState
     },
-
-    [
-      getFormState,
-      id,
-      collectionSlug,
-      getDocPreferences,
-      globalSlug,
-      schemaFieldsPath,
-      blockType,
-      parentDocumentFields,
-      isEditable,
-      editor,
-      nodeKey,
-      CustomBlockFromProps,
-      CustomLabelFromProps,
-    ],
+    [blockType, editor, nodeKey],
   )
 
-  useEffect(() => {
-    return () => {
-      abortAndIgnore(onChangeAbortControllerRef.current)
-    }
-  }, [])
+  const onChange = useCallback<NonNullable<FormProps['onChange']>[number]>(
+    ({ formState, submitted }) => {
+      applyServerState(formState, formState)
+
+      if (submitted) {
+        if (!CustomLabelFromProps) {
+          setCustomLabel(formState._components?.customComponents?.BlockLabel ?? undefined)
+        }
+        if (!CustomBlockFromProps) {
+          setCustomBlock(formState._components?.customComponents?.Block ?? undefined)
+        }
+        setErrorCount(Object.values(formState).filter((field) => field.valid === false).length)
+      }
+    },
+    [applyServerState, CustomLabelFromProps, CustomBlockFromProps],
+  )
 
   const removeBlock = useCallback(() => {
     editor.update(() => {
@@ -604,8 +548,9 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
                       Actions
                     ) : isEditable ? (
                       <Popup
-                        button={<MoreIcon />}
+                        button={<MoreButton aria-label={t('general:moreOptions')} />}
                         buttonClassName={`${baseClass}__actions-button`}
+                        buttonType="custom"
                         caret={false}
                         horizontalAlign="right"
                         popupType="menu"
@@ -645,7 +590,6 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
                                   close()
                                 }}
                               >
-                                <XIcon />
                                 {t('general:remove')}
                               </PopupList.Button>
                             )}
@@ -675,6 +619,7 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
                             role: 'button',
                             tabIndex: 0,
                           },
+                          draggable: true,
                           listeners: { onBlur },
                         }
                       : undefined
@@ -707,9 +652,7 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
                             <SectionTitle path="blockName" readOnly={!isEditable} />
                           )}
 
-                          {fieldHasErrors && (
-                            <ErrorPill count={errorCount ?? 0} i18n={i18n} withMessage />
-                          )}
+                          {fieldHasErrors && <BlockErrorPill count={errorCount ?? 0} />}
                         </div>
                       )}
                     </div>
@@ -749,7 +692,6 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
       baseClass,
       clientBlock?.admin?.disableBlockName,
       blockType,
-      i18n,
       isCollapsed,
       onCollapsedChange,
       isEditable,
@@ -816,24 +758,19 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
     return (
       <div data-block-drawer-slug={drawerSlug} style={{ display: 'contents' }}>
         <Form
-          beforeSubmit={[
-            async ({ formState }) => {
-              // This is only called when form is submitted from drawer - usually only the case if the block has a custom Block component
-              return await onChange({ formState, submit: true })
-            },
-          ]}
           el="div"
           fields={clientBlock?.fields ?? []}
           initialState={initialState}
           onChange={[onChange]}
-          onSubmit={(formState, newData) => {
+          onSubmit={(formState) => {
             // This is only called when form is submitted from drawer - usually only the case if the block has a custom Block component
+            const newData = getDataFromFormState(formState, true) as BlockFields
             newData.blockType = blockType
             editor.update(
               () => {
                 const node = $getNodeByKey(nodeKey)
                 if (node && $isBlockNode(node)) {
-                  node.setFields(newData as BlockFields, true)
+                  node.setFields(newData, true)
                 }
               },
               // Without this, the outer editor's reconciler resets DOM selection
@@ -842,6 +779,8 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
             )
             toggleDrawer()
           }}
+          readOnly={!isEditable}
+          schemaPath={schemaFieldsPath}
           submitted={submitted}
           uuid={formUuid}
         >
@@ -878,6 +817,8 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
     formUuid,
     initialState,
     nodeKey,
+    schemaFieldsPath,
+    isEditable,
     onChange,
     submitted,
   ])
@@ -893,4 +834,15 @@ export const BlockComponent: React.FC<BlockComponentProps> = (props) => {
   }
 
   return Block
+}
+
+/**
+ * Reads `i18n` itself so `BlockCollapsible` does not depend on it. `BlockCollapsible` is created in
+ * a `useMemo`, so each new `i18n` object (e.g. once the date-fns locale is set after mount) would
+ * remount the whole block, closing its open menus and dropping focus.
+ */
+const BlockErrorPill: React.FC<{ readonly count: number }> = ({ count }) => {
+  const { i18n } = useTranslation()
+
+  return <ErrorPill count={count} i18n={i18n} withMessage />
 }

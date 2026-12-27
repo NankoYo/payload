@@ -48,11 +48,11 @@ function formatValue(value: unknown): {
 }
 
 export const Text: React.FC<TextFieldDiffClientProps> = ({
-  comparisonValue: valueFrom,
   field,
   locale,
   nestingLevel,
-  versionValue: valueTo,
+  valueFrom,
+  valueTo,
 }) => {
   const { i18n } = useTranslation()
 
@@ -76,10 +76,16 @@ export const Text: React.FC<TextFieldDiffClientProps> = ({
   const renderedValueTo: string = formattedValueTo.value ?? placeholder
 
   const { From, To } = getHTMLDiffComponents({
+    deletionLabels: {
+      end: i18n.t('version:endDeletedText'),
+      start: i18n.t('version:deletedText'),
+    },
     fromHTML: '<p>' + renderedValueFrom + '</p>',
+    fromLabel: i18n.t('version:comparingAgainst'),
     postProcess: unescapeDiffHTML,
     toHTML: '<p>' + renderedValueTo + '</p>',
     tokenizeByCharacter,
+    toLabel: i18n.t('version:version'),
   })
 
   return (

@@ -112,7 +112,9 @@ test.describe('Bulk Edit', () => {
     await selectTableRow(page, titleOfPostToDelete2)
 
     await page.locator('.delete-documents__toggle').click()
-    await page.locator('#confirm-delete-many-docs [data-dialog-action="confirm"]').click()
+    const confirmation = page.locator('#confirm-delete-many-docs')
+    await expect(confirmation).toHaveAccessibleDescription('You are about to delete 2 Posts')
+    await confirmation.locator('[data-dialog-action="confirm"]').click()
 
     await expect(page.locator('.payload-toast-container .toast-success')).toContainText(
       'Deleted 2 Posts successfully.',
@@ -664,7 +666,7 @@ test.describe('Bulk Edit', () => {
     const titleOption = fieldSelectMenu.locator('.rs__option:has-text("Title")').first()
     await titleOption.click()
 
-    await editDrawer.locator('input#field-title').fill(bulkEditValue)
+    await editDrawer.locator('input[name="title"]').fill(bulkEditValue)
 
     await editDrawer.locator('button[type="submit"]:has-text("Publish changes")').click()
 
@@ -1092,5 +1094,5 @@ async function createPost(
       title: 'Post Title',
       ...(dataOverrides || {}),
     },
-  }) as unknown as Promise<Post>
+  })
 }

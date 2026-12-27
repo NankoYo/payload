@@ -26,15 +26,7 @@ import { UploadDiffHTMLConverterAsync } from './converters/upload/index.js'
 const baseClass = 'lexical-diff'
 
 export const LexicalDiffComponent: React.FC<RichTextFieldDiffServerProps> = async (args) => {
-  const {
-    comparisonValue: valueFrom,
-    field,
-    i18n,
-    locale,
-    nestingLevel,
-    req,
-    versionValue: valueTo,
-  } = args
+  const { field, i18n, locale, nestingLevel, req, valueFrom, valueTo } = args
 
   const internalDocToHref = async ({
     linkNode,
@@ -105,6 +97,10 @@ export const LexicalDiffComponent: React.FC<RichTextFieldDiffServerProps> = asyn
   })
 
   const { From, To } = getHTMLDiffComponents({
+    deletionLabels: {
+      end: i18n.t('version:endDeletedText'),
+      start: i18n.t('version:deletedText'),
+    },
     // Ensure empty paragraph is displayed for empty rich text fields - otherwise, toHTML may be displayed in the wrong column
     fromHTML: fromHTML?.length ? fromHTML : '<p></p>',
     toHTML: toHTML?.length ? toHTML : '<p></p>',

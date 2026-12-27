@@ -1,9 +1,11 @@
 import type { SerializedEditorState } from '@payloadcms/richtext-lexical/lexical'
 import type { useAuth } from '@payloadcms/ui'
+import type { fieldSchemasToFormState } from '@payloadcms/ui/forms/fieldSchemasToFormState'
 import type {
   Access,
   ArrayField,
   AuthenticatedUser,
+  BeforeValidateOperation,
   Block,
   BlockRowLabelClientProps,
   BlockRowLabelServerProps,
@@ -12,13 +14,28 @@ import type {
   BlocksFieldLabelServerProps,
   BulkOperationResult,
   CollapsibleField,
+  CollectionAfterChangeHook,
+  CollectionBeforeChangeHook,
+  CollectionBeforeValidateHook,
+  CollectionConfig,
+  CollectionPermission,
   CollectionSlug,
   CustomDocumentViewConfig,
   DefaultDocumentViewConfig,
+  Field,
   FieldClientProps,
   FieldErrorServerProps,
+  FieldHookArgs,
+  FieldOperation,
+  FieldPermissions,
   FieldServerProps,
+  GenerateCollectionFrontendURL,
   GeneratedTypes,
+  GlobalAfterChangeHook,
+  GlobalBeforeChangeHook,
+  GlobalBeforeValidateHook,
+  GlobalConfig,
+  GlobalPermission,
   Job,
   JobTaskStatus,
   JoinFieldLabelServerProps,
@@ -27,6 +44,7 @@ import type {
   MeOperationResult,
   NamedGroupField,
   NamedTab,
+  Operation,
   PaginatedDocs,
   PayloadClientComponentProps,
   PayloadRequest,
@@ -36,6 +54,7 @@ import type {
   SanitizedCollectionConfig,
   SanitizedGlobalConfig,
   SelectType,
+  ServerComponentProps,
   TabsField,
   TextField,
   TextFieldClientProps,
@@ -47,6 +66,9 @@ import type {
   UnnamedTab,
   UntypedPayloadTypes,
   UploadFieldErrorServerProps,
+  Validate,
+  ValidationFieldError,
+  ValidationResult,
   Where,
 } from 'payload'
 import type { FC } from 'react'
@@ -73,7 +95,7 @@ import {
 } from '@payloadcms/richtext-lexical'
 import { convertLexicalToPlaintext } from '@payloadcms/richtext-lexical/plaintext'
 import { PayloadSDK } from '@payloadcms/sdk'
-import payload from 'payload'
+import payload, { generateFrontendURL } from 'payload'
 import { describe, expect, test } from 'tstyche'
 
 import type {
@@ -88,7 +110,7 @@ import type {
   SerializedListItemNode as GenLI,
   SerializedLinkNode as GenLink,
   SerializedListNode as GenList,
-  LexicalNodes_D5E7E2D8 as GenNodeUnion,
+  LexicalNodes_A5EF17B3 as GenNodeUnion,
   SerializedParagraphNode as GenParagraph,
   SerializedQuoteNode as GenQuote,
   SerializedTabNode as GenTab,
@@ -112,6 +134,164 @@ import type {
 } from './payload-types.js'
 
 describe('Types testing', () => {
+  describe('validate operation types', () => {
+    test('should expose beforeValidate operations', () => {
+      expect<BeforeValidateOperation>().type.toBe<'create' | 'update' | 'validate'>()
+      expect<FieldOperation>().type.toBe<'create' | 'read' | 'update' | 'validate'>()
+      expect<Operation>().type.toBe<'create' | 'delete' | 'read' | 'update' | 'validate'>()
+      expect<PayloadRequest['operation']>().type.toBe<Operation | undefined>()
+    })
+
+    test('should limit form state operations to field operations', () => {
+      expect<Parameters<typeof fieldSchemasToFormState>[0]['operation']>().type.toBe<
+        FieldOperation | undefined
+      >()
+      expect<ServerComponentProps['operation']>().type.toBe<FieldOperation>()
+    })
+
+    test('should expose validate only to validation lifecycle types', () => {
+      expect<{
+        locale?: string
+        message: string
+        path: string
+      }>().type.toBeAssignableTo<ValidationFieldError>()
+      expect<'validate'>().type.toBeAssignableTo<PayloadRequest['operation']>()
+      expect<'validate'>().type.toBeAssignableTo<FieldHookArgs['operation']>()
+      expect<'validate'>().type.toBeAssignableTo<Parameters<Validate>[1]['operation']>()
+      expect<'validate'>().type.toBeAssignableTo<
+        Parameters<CollectionBeforeValidateHook>[0]['operation']
+      >()
+      expect<'validate'>().type.toBeAssignableTo<
+        Parameters<CollectionBeforeChangeHook>[0]['operation']
+      >()
+      expect<'validate'>().type.not.toBeAssignableTo<
+        Parameters<CollectionAfterChangeHook>[0]['operation']
+      >()
+      expect<'validate'>().type.toBeAssignableTo<
+        Parameters<GlobalBeforeValidateHook>[0]['operation']
+      >()
+      expect<'validate'>().type.toBeAssignableTo<
+        Parameters<GlobalBeforeChangeHook>[0]['operation']
+      >()
+      expect<'validate'>().type.not.toBeAssignableTo<
+        Parameters<GlobalAfterChangeHook>[0]['operation']
+      >()
+      expect<CollectionConfig>().type.toBeAssignableFrom<{
+        access: { validate: () => true }
+        fields: []
+        slug: 'posts'
+      }>()
+      expect<GlobalConfig>().type.toBeAssignableFrom<{
+        access: { validate: () => true }
+        fields: []
+        slug: 'settings'
+      }>()
+      expect<Field>().type.toBeAssignableFrom<{
+        access: { validate: () => true }
+        name: 'title'
+        type: 'text'
+      }>()
+      expect<CollectionPermission>().type.toHaveProperty('validate')
+      expect<GlobalPermission>().type.toHaveProperty('validate')
+      expect<FieldPermissions>().type.toHaveProperty('validate')
+    })
+
+    test('should require collection create data and allow the locale to be omitted', () => {
+      expect(payload.validate).type.toBeCallableWith({
+        collection: 'pages',
+        data: {},
+        locale: null,
+      })
+      expect(payload.validate).type.toBeCallableWith({
+        collection: 'pages',
+        data: {},
+      })
+      expect(payload.validate).type.not.toBeCallableWith({
+        collection: 'pages',
+        locale: null,
+      })
+      expect(payload.validate).type.not.toBeCallableWith({
+        collection: 'pages',
+        data: {},
+        fallbackLocale: null,
+        locale: null,
+      })
+    })
+
+    test('should allow collection update and global validation data to be omitted', () => {
+      expect(payload.validate).type.toBeCallableWith({
+        id: 'document-id',
+        collection: 'pages',
+      })
+      expect(payload.validate).type.toBeCallableWith({
+        id: 'document-id',
+        collection: 'pages',
+        locale: null,
+      })
+      expect(payload.validateGlobal).type.toBeCallableWith({
+        slug: 'menu',
+      })
+      expect(payload.validateGlobal).type.toBeCallableWith({
+        slug: 'menu',
+        locale: null,
+      })
+      expect(payload.validateGlobal).type.not.toBeCallableWith({
+        slug: 'menu',
+        fallbackLocale: null,
+        locale: null,
+      })
+      expect(
+        payload.validate({
+          collection: 'pages',
+          data: {},
+          locale: null,
+        }),
+      ).type.toBe<Promise<ValidationResult>>()
+      expect(
+        payload.validateGlobal({
+          slug: 'menu',
+          locale: null,
+        }),
+      ).type.toBe<Promise<ValidationResult>>()
+    })
+
+    test('should accept multi-locale selectors without exposing concurrency controls', () => {
+      const mutableLocales: [null, ...null[]] = [null]
+      const readonlyLocales = [null] as const
+
+      expect(payload.validate).type.toBeCallableWith({
+        collection: 'pages',
+        data: {},
+        locale: mutableLocales,
+      })
+      expect(payload.validate).type.toBeCallableWith({
+        collection: 'pages',
+        data: {},
+        locale: readonlyLocales,
+      })
+      expect(payload.validate).type.toBeCallableWith({
+        collection: 'pages',
+        data: {},
+        locale: 'all',
+      })
+      expect(payload.validateGlobal).type.toBeCallableWith({
+        slug: 'menu',
+        locale: 'all',
+      })
+      expect(payload.validate).type.not.toBeCallableWith({
+        collection: 'pages',
+        concurrency: 4,
+        data: {},
+        locale: 'all',
+      })
+      expect(payload.validate).type.not.toBeCallableWith({
+        collection: 'pages',
+        data: {},
+        locale: [],
+      })
+    })
+  })
+
   test('sanitized collection readVersions access is required', () => {
     expect<SanitizedCollectionConfig['access']['readVersions']>().type.toBe<Access>()
   })
@@ -786,6 +966,48 @@ describe('Types testing', () => {
           overrideAccess: true,
         }),
       ).type.toBe<Promise<Omit<Post, 'title'>>>()
+    })
+  })
+
+  describe('generateFrontendURL', () => {
+    test('should type doc from the collection slug', () => {
+      expect(generateFrontendURL).type.toBeCallableWith({
+        collection: 'posts',
+        doc: { title: 'Title' },
+        payload,
+      })
+      expect(generateFrontendURL).type.not.toBeCallableWith({
+        collection: 'posts',
+        doc: { title: 1 },
+        payload,
+      })
+    })
+
+    test('should type doc from the global slug', () => {
+      expect(generateFrontendURL).type.toBeCallableWith({ doc: {}, global: 'menu', payload })
+      expect(generateFrontendURL).type.not.toBeCallableWith({
+        doc: { text: 1 },
+        global: 'menu',
+        payload,
+      })
+    })
+
+    test('should take either payload or a full req', () => {
+      const req = {} as PayloadRequest
+
+      expect(generateFrontendURL).type.toBeCallableWith({ collection: 'posts', doc: {}, req })
+      expect(generateFrontendURL).type.not.toBeCallableWith({ collection: 'posts', doc: {} })
+      expect(generateFrontendURL).type.not.toBeCallableWith({
+        collection: 'posts',
+        doc: {},
+        req: {} as Partial<PayloadRequest>,
+      })
+    })
+
+    test('should pass a partial doc to the config function', () => {
+      expect<Parameters<GenerateCollectionFrontendURL<'posts'>>[0]['doc']>().type.toBe<
+        Partial<Post>
+      >()
     })
   })
 
@@ -1783,6 +2005,7 @@ describe('Types testing', () => {
         | 'pages'
         | 'pages-categories'
         | 'payload-kv'
+        | 'payload-llm-instructions'
         | 'payload-locked-documents'
         | 'payload-migrations'
         | 'payload-preferences'
@@ -1814,6 +2037,7 @@ describe('Types testing', () => {
         | 'pages'
         | 'pages-categories'
         | 'payload-kv'
+        | 'payload-llm-instructions'
         | 'payload-locked-documents'
         | 'payload-migrations'
         | 'payload-preferences'
@@ -1843,6 +2067,17 @@ describe('Types testing', () => {
         },
       })
       expect(result).type.toBe<LocalConfig['collections']['posts']>()
+    })
+
+    test('SDK create should not require the collection field on auth collections', () => {
+      const _sdk = new PayloadSDK<LocalConfig>({ baseURL: '' })
+      expect(_sdk.create).type.toBeCallableWith({
+        collection: 'users',
+        data: {
+          email: 'dev@payloadcms.com',
+          password: 'test',
+        },
+      })
     })
 
     test('SDK create data should be typed and reject invalid properties', () => {
@@ -1897,6 +2132,22 @@ describe('Types testing', () => {
         select: { richText: false },
       })
       expect(result).type.toBe<Omit<Post, 'richText'>>()
+    })
+
+    test('SDK findOne returns the selected document or null', async () => {
+      const _sdk = new PayloadSDK<LocalConfig>({ baseURL: '' })
+      const result = await _sdk.findOne({
+        collection: 'posts',
+        select: { namedGroup: true, title: true },
+      })
+      expect(result).type.toBe<null | Pick<Post, 'id' | 'namedGroup' | 'title'>>()
+    })
+
+    test('SDK findOne rejects limit, page and pagination', () => {
+      const _sdk = new PayloadSDK<LocalConfig>({ baseURL: '' })
+      expect(_sdk.findOne).type.not.toBeCallableWith({ collection: 'posts', limit: 5 })
+      expect(_sdk.findOne).type.not.toBeCallableWith({ collection: 'posts', page: 2 })
+      expect(_sdk.findOne).type.not.toBeCallableWith({ collection: 'posts', pagination: true })
     })
   })
 

@@ -1,3 +1,5 @@
+import type { Where } from 'payload'
+
 import { spawn } from 'node:child_process'
 import path from 'path'
 import {
@@ -105,6 +107,25 @@ test.suite('Queues - Payload', { config: './config.ts' }, () => {
   })
 
   test.describe('access control', () => {
+    test('should restrict job statistics reads for admin users', async ({ payload }) => {
+      expect(user.collection).toBe(payload.config.admin.user)
+      await expect(
+        payload.findGlobal({ slug: 'payload-jobs-stats', overrideAccess: false, user }),
+      ).rejects.toThrow(Forbidden)
+    })
+
+    test('should restrict job statistics updates for admin users', async ({ payload }) => {
+      expect(user.collection).toBe(payload.config.admin.user)
+      await expect(
+        payload.updateGlobal({
+          slug: 'payload-jobs-stats',
+          data: { stats: {} },
+          overrideAccess: false,
+          user,
+        }),
+      ).rejects.toThrow(Forbidden)
+    })
+
     test('should deny raw job creation when access control is enabled', async ({ payload }) => {
       const req = await createPayloadRequest({ payload, user })
 
@@ -221,6 +242,36 @@ test.suite('Queues - Payload', { config: './config.ts' }, () => {
 
       expect(response.status).toBe(200)
     })
+
+    test('will accept cookie auth on jobs runner from a same-origin request', async ({
+      restClient,
+    }) => {
+      const response = await restClient.GET('/payload-jobs/run?silent=true', {
+        headers: {
+          Cookie: `payload-token=${token}`,
+          'Sec-Fetch-Site': 'same-origin',
+        },
+      })
+
+      expect(response.status).toBe(200)
+    })
+
+    for (const path of ['/payload-jobs/run?silent=true', '/payload-jobs/handle-schedules']) {
+      test(`will reject cookie auth on ${path} from a cross-site navigation`, async ({
+        restClient,
+      }) => {
+        const response = await restClient.GET(path, {
+          headers: {
+            Cookie: `payload-token=${token}`,
+            'Sec-Fetch-Dest': 'document',
+            'Sec-Fetch-Mode': 'navigate',
+            'Sec-Fetch-Site': 'cross-site',
+          },
+        })
+
+        expect(response.status).toBe(401)
+      })
+    }
 
     test('should fail access control on local api .queue by default', async ({ payload }) => {
       await expect(
@@ -2371,6 +2422,49 @@ test.suite('Queues - Payload', { config: './config.ts' }, () => {
     const runResponse = await payload.jobs.run({ silent: true, overrideAccess: true })
     expect(runResponse.noJobsRemaining).toBe(true)
     expect(runResponse.jobStatus).toBeUndefined()
+  })
+
+  test('should cancel only the scheduled job with the exact input message', async ({ payload }) => {
+    const message = "Editor's Café/UK"
+    const waitUntil = new Date(Date.now() + 60_000)
+    const job = await payload.jobs.queue({
+      input: { message },
+      overrideAccess: true,
+      task: 'CreateSimple',
+      waitUntil,
+    })
+    const otherJob = await payload.jobs.queue({
+      input: { message: `${message} 2` },
+      overrideAccess: true,
+      task: 'CreateSimple',
+      waitUntil,
+    })
+
+    const where: Where = {
+      and: [{ taskSlug: { equals: 'CreateSimple' } }, { 'input.message': { equals: message } }],
+    }
+    const { totalDocs } = await payload.count({
+      collection: 'payload-jobs',
+      overrideAccess: true,
+      where,
+    })
+    expect(totalDocs).toBe(1)
+
+    await payload.jobs.cancel({ overrideAccess: true, where })
+
+    const canceled = await payload.findByID({
+      id: job.id,
+      collection: 'payload-jobs',
+      overrideAccess: true,
+    })
+    const pending = await payload.findByID({
+      id: otherJob.id,
+      collection: 'payload-jobs',
+      overrideAccess: true,
+    })
+    expect(canceled.error).toMatchObject({ cancelled: true })
+    expect(pending.hasError).toBe(false)
+    expect(pending.waitUntil).toBe(waitUntil.toISOString())
   })
 
   test('ensure jobs can be cancelled using payload.jobs.cancel', async ({ payload }) => {

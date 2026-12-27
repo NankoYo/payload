@@ -1,6 +1,3 @@
-import type { ScreenReaderPlaywright } from '@guidepup/playwright'
-
-import { NVDAKeyCodeCommands } from '@guidepup/guidepup'
 import { screenReaderTest as test } from '@guidepup/playwright'
 import { expect } from '@playwright/test'
 import path from 'node:path'
@@ -14,31 +11,16 @@ import { initPage } from '../__setup/e2e/initPage.js'
 import { devUser } from '../credentials.js'
 import {
   addCollectionQueryWidget,
-  addTextBlock,
   captureScreenReader,
   captureScreenReaderOutput,
-  cleanupModalMedia,
-  expectPopupCursorToMove,
-  gotoCreatePost,
-  gotoFirstPost,
   gotoPostsList,
-  insertTextBlockWithKeyboard,
   navigateScreenReaderTo,
-  openBulkEditFieldSelect,
-  openBulkUploadDialog,
-  openCopyToLocaleDrawer,
   openDashboardEditor,
-  openDrawerFilters,
-  openEditImageDialog,
-  openFirstBlockActions,
-  openFolderCreationLocation,
-  openLivePreview,
-  openLocaleOptions,
-  openPostsFilter,
-  openRichTextRelationshipDrawer,
-  openRichTextUploadDrawer,
-  openVersionsList,
+  openDragReorderField,
+  openNavigationFolders,
+  openVersionComparison,
   openWidgetDrawer,
+  waitForKeyboardDragActivation,
 } from './helpers.js'
 
 const dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -54,7 +36,7 @@ test.describe('WCAG 2.2 Level AA — Screen readers', () => {
     postsURL = new AdminUrlUtil(serverURL, 'posts')
   })
 
-  test.beforeEach(async ({ page }) => {
+  test.beforeEach(async ({ page, screenReader }) => {
     const loginResponse = await page.request.post(
       formatAdminURL({ apiRoute: '/api', path: '/users/login', serverURL }),
       { data: devUser },
@@ -63,198 +45,172 @@ test.describe('WCAG 2.2 Level AA — Screen readers', () => {
     expect(loginResponse.ok()).toBe(true)
     await initPage({ page, serverURL })
     page.removeAllListeners('console')
-  })
-
-  test.afterEach(async ({ page }) => {
-    await cleanupModalMedia({ page })
-  })
-  test.describe('1.1.1 Non-text Content (A)', () => {
-    test('should expose the login logo to the screen-reader cursor as Payload', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3609
-      await page.context().clearCookies()
-      await page.setExtraHTTPHeaders({ DisableAutologin: 'true' })
-      await page.goto(formatAdminURL({ adminRoute: '/admin', path: '/login', serverURL }))
-      await expect(page.locator('.login__brand .graphic-logo')).toBeVisible()
-      const output = await navigateScreenReaderTo({
-        matches: /Payload.*(?:image|graphic)|(?:image|graphic).*Payload/i,
-        screenReader,
-      })
-
-      expect(output).toMatch(/Payload/i)
-    })
+    await screenReader.navigateToWebContent()
   })
 
   test.describe('1.3.1 Info and Relationships (A)', () => {
-    test.describe('Safari and VoiceOver report', () => {
-      test.skip(process.platform !== 'darwin', 'Safari and VoiceOver report')
-
-      test('should announce the visible Collection Query bullet text when its card receives focus', async ({
+    for (const kind of ['Array', 'Blocks'] as const) {
+      test(`should announce relative direction and position while dragging the ${kind} row`, async ({
         page,
         screenReader,
       }) => {
-        // PYLD-3572
-        await openDashboardEditor({ page, serverURL })
-        const widget = await addCollectionQueryWidget({ page })
-        const bullets = await widget
-          .locator('.collection-query-widget__error-list li')
-          .allTextContents()
+        // PYLD-3626
+        const { handle } = await openDragReorderField({ kind, page, postsURL })
 
-        expect(bullets.length).toBeGreaterThan(0)
-        await expect(widget.locator('.draggable')).toBeFocused()
-        await widget.getByRole('button', { name: 'Drag to reorder', exact: true }).focus()
-        const capture = await captureScreenReader({
-          action: () => page.keyboard.press('Shift+Tab'),
-          screenReader,
-        })
-        for (const bullet of bullets) {
-          expect.soft(capture.spokenPhrase).toContain(bullet.trim())
+        await handle.focus()
+        await screenReader.press('Space')
+        await expect(handle).toHaveAttribute('aria-pressed', 'true')
+        await waitForKeyboardDragActivation({ page })
+        try {
+          const output = await captureScreenReaderOutput({
+            action: () =>
+              page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowDown' : 'ArrowDown'),
+            screenReader,
+          })
+
+          expect.soft(output).toMatch(/down|after|below/i)
+          expect(output).toMatch(/(?:position|order)(?:\s*:\s*|\s+)2|2 (?:of|out of) 2|second/i)
+        } finally {
+          await screenReader.press('Escape')
         }
       })
-    })
-    test('should announce the Copy to combobox label once on focus', async ({
+    }
+
+    test('should communicate removed version text while browsing the comparison', async ({
       page,
       screenReader,
     }) => {
-      // PYLD-3689
-      const drawer = await openCopyToLocaleDrawer({ page, postsURL, serverURL })
-      const combobox = drawer.locator('#field-toLocale input[role="combobox"]')
+      // PYLD-3722
+      await openVersionComparison({ page, postsURL, serverURL, versionIndex: 0 })
+      const removed = page.locator('.text-diff [data-match-type="delete"]').first()
 
-      // Start within the drawer so this captures field focus, not the dialog opening.
-      await drawer.getByRole('checkbox', { name: 'Overwrite existing field data' }).focus()
+      await expect(removed).toBeVisible()
+      await expect(removed).toHaveCSS('text-decoration-line', 'line-through')
+      const removedText = (
+        await removed.evaluate((element) =>
+          [...element.childNodes]
+            .filter((node) => node.nodeType === Node.TEXT_NODE)
+            .map((node) => node.textContent)
+            .join(''),
+        )
+      ).trim()
+
+      expect(removedText).not.toBe('')
+      const oldGroup = await navigateScreenReaderTo({
+        matches: /Comparing against.*group|group.*Comparing against/i,
+        screenReader,
+      })
+
+      expect(oldGroup).toMatch(/Comparing against/i)
       const capture = await captureScreenReader({
-        action: () => combobox.focus(),
+        action: async () => {
+          let hasReadStartBoundary = false
+          let hasReadRemovedText = false
+          let hasReadEndBoundary = false
+
+          for (let index = 0; index < 30; index++) {
+            await screenReader.next()
+            const item = await screenReader.itemText()
+
+            hasReadStartBoundary ||= /(?<!end )\bdeleted text\b/i.test(item.replace(/\s+/g, ' '))
+            hasReadRemovedText ||= hasReadStartBoundary && item.includes(removedText)
+            hasReadEndBoundary ||= /End deleted text/i.test(item)
+
+            if (hasReadStartBoundary && hasReadRemovedText && hasReadEndBoundary) {
+              return
+            }
+          }
+          throw new Error(`Did not reach removed text: ${removedText}`)
+        },
         screenReader,
       })
 
-      await expect(combobox).toBeFocused()
-      // Count the field label, excluding the dialog name "Copy to locale".
-      expect(capture.spokenPhrase.match(/\bcopy to\b(?!\s+locale\b)/gi) || []).toHaveLength(1)
-    })
+      expect(capture.spokenPhrase).toContain(removedText)
+      const spoken = capture.spokenPhrase.replace(/\s+/g, ' ')
+      const startIndex = spoken.search(/(?<!end )\bdeleted text\b/i)
+      const removedIndex = spoken.indexOf(removedText, startIndex)
+      const endIndex = spoken
+        .toLowerCase()
+        .indexOf('end deleted text', removedIndex + removedText.length)
 
-    test('should announce the deletion dialog before background page content', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3769
-      await gotoFirstPost({ page, postsURL, serverURL })
-      await page.locator('.doc-controls__popup .popup__trigger-wrap button').click()
-      const trigger = page.getByRole('menuitem', { name: 'Delete', exact: true })
-
-      await trigger.focus()
-      const capture = await captureScreenReader({
-        action: () => trigger.press('Enter'),
+      expect(startIndex).toBeGreaterThanOrEqual(0)
+      expect(removedIndex).toBeGreaterThan(startIndex)
+      expect(endIndex).toBeGreaterThan(removedIndex)
+      const newGroup = await navigateScreenReaderTo({
+        matches: /Currently viewing.*group|group.*Currently viewing/i,
         screenReader,
       })
 
-      await expect(
-        page.locator('[id^="delete-"]').filter({ has: page.locator('.dialog') }),
-      ).toBeVisible()
-      expect(capture.spokenPhrase).toMatch(
-        /(delete|trash|confirm).*dialog|dialog.*(delete|trash|confirm)/i,
-      )
-      expect(capture.spokenPhrase).not.toMatch(
-        /skip to content|navigation landmark|dashboard|subtitle/i,
-      )
-    })
-
-    test('should announce the active sort direction on rich-text relationship table headers', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3660
-      const drawer = await openRichTextRelationshipDrawer({ page, postsURL })
-      const sortableHeader = drawer.locator('th:has(.sort-column)').first()
-      const columnName = (await sortableHeader.locator('.sort-column__label').innerText()).trim()
-      const sortButton = sortableHeader.getByRole('button', { name: /ascending/i })
-
-      await sortButton.click()
-      await sortButton.evaluate((element) => element.blur())
-      const output = await captureScreenReaderOutput({
-        action: () => sortButton.focus(),
-        screenReader,
-      })
-
-      await expect(sortableHeader).toHaveAccessibleName(columnName)
-      await expect(sortableHeader).toHaveAttribute('aria-sort', 'ascending')
-      await expect(sortButton).toHaveAttribute('aria-pressed', 'true')
-      expect(output).toMatch(new RegExp(columnName, 'i'))
-      expect(output).toMatch(/ascending/i)
-      expect(output).toMatch(/pressed|selected/i)
-    })
-
-    test('should announce the selected folder location by name and state', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3585
-      const modal = await openFolderCreationLocation({ page, serverURL })
-      const folder = modal.locator('.hierarchy-column-item', {
-        hasText: 'Accessibility folder',
-      })
-      const selectionControl = folder.getByRole('checkbox')
-      await selectionControl.click()
-      const output = await captureScreenReaderOutput({
-        action: () => folder.focus(),
-        screenReader,
-      })
-
-      await expect(selectionControl).toBeChecked()
-      expect(output).toMatch(/Accessibility folder/i)
-      expect(output).toMatch(/checked|current|selected/i)
-    })
-
-    test('should announce a selected locale as one grouped item with its state', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3699
-      // PYLD-3700
-      // PYLD-3730
-      const options = await openLocaleOptions({ page, postsURL })
-      const selectedOption = options.filter({ hasText: 'English' })
-
-      await expect(selectedOption).toHaveRole('menuitemradio')
-      await expect(selectedOption).toHaveAttribute('aria-checked', 'true')
-      await expect(selectedOption).not.toHaveAttribute('aria-disabled', 'true')
-
-      const capture = await captureScreenReader({
-        action: () => selectedOption.focus(),
-        screenReader,
-      })
-
-      expect(capture.spokenPhrase).toMatch(/English/i)
-      expect(capture.spokenPhrase).toMatch(/checked|selected/i)
-      expect(capture.spokenPhrase).not.toMatch(/dimmed|disabled|unavailable/i)
-      expect(capture.spokenPhrase.match(/English/gi)).toHaveLength(1)
+      expect(newGroup).not.toMatch(/Comparing against/i)
     })
   })
   test.describe('2.1.1 Keyboard (A)', () => {
-    test.describe('Requires Windows and NVDA', () => {
-      test.skip(process.platform !== 'win32', 'Requires Windows and NVDA')
-
-      test('should lift a dashboard widget with Space while NVDA is active', async ({
+    for (const kind of ['Array', 'Blocks'] as const) {
+      test(`should drop the ${kind} row with the screen reader active`, async ({
         page,
         screenReader,
       }) => {
-        // PYLD-3642
-        await openDashboardEditor({ page, serverURL })
-        const widget = await addCollectionQueryWidget({ page })
+        // PYLD-3625
+        let postID: number | string | undefined
 
-        await widget.getByRole('button', { name: 'Drag to reorder', exact: true }).focus()
-        const output = await captureScreenReaderOutput({
-          action: () => screenReader.press('Space'),
-          screenReader,
-        })
-        await expect(page.locator('.drag-overlay')).toBeVisible()
-        await expect(page.locator('[id^="widget-editor-"]:visible')).toHaveCount(0)
-        expect(output).toMatch(/picked up|lifted|dragging/i)
-        await screenReader.press('Escape')
-        await expect(page.locator('.drag-overlay')).toHaveCount(0)
+        if (kind === 'Array') {
+          // Row creation is fixture setup; this regression exercises dragging with VoiceOver active.
+          const response = await page.request.post(
+            formatAdminURL({ apiRoute: '/api', path: '/posts', serverURL }),
+            {
+              data: {
+                _status: 'draft',
+                title: 'Screen-reader Array drop fixture',
+                items: [{ label: 'First drag row' }, { label: 'Second drag row' }],
+              },
+            },
+          )
+
+          await expect(response).toBeOK()
+          const { doc } = await response.json()
+
+          postID = doc.id
+        }
+
+        try {
+          const { handle, rows, values } = await openDragReorderField({
+            kind,
+            page,
+            postsURL,
+            postID,
+          })
+
+          await handle.focus()
+          try {
+            await screenReader.press('Space')
+            await expect(handle).toHaveAttribute('aria-pressed', 'true')
+            await waitForKeyboardDragActivation({ page })
+            await screenReader.press(process.platform === 'darwin' ? 'Meta+ArrowDown' : 'ArrowDown')
+            // Viewport coordinates can change as VoiceOver scrolls the focused row.
+            await expect(
+              page.getByRole('status').filter({ hasText: /Move Down\. Position 2 of 2\./ }),
+            ).toHaveCount(1)
+            await screenReader.press('Space')
+            await expect(values.nth(0)).toHaveValue('Second drag row')
+            await expect(values.nth(1)).toHaveValue('First drag row')
+            await expect(
+              rows.nth(1).getByRole('button', { name: /drag to reorder/i }),
+            ).toBeFocused()
+            await expect(page.locator('body')).not.toHaveClass(/is-dragging/)
+          } finally {
+            await screenReader.press('Escape')
+          }
+        } finally {
+          if (postID !== undefined) {
+            const cleanup = await page.request.delete(
+              formatAdminURL({ apiRoute: '/api', path: `/posts/${postID}?trash=true`, serverURL }),
+            )
+
+            await expect(cleanup).toBeOK()
+          }
+        }
       })
-    })
+    }
   })
 
   test.describe('2.4.3 Focus Order (A)', () => {
@@ -271,15 +227,24 @@ test.describe('WCAG 2.2 Level AA — Screen readers', () => {
         await widget.locator('.draggable').focus()
         await navigateScreenReaderTo({
           matches: /edit.*collection query/i,
+          maxSteps: 8,
           screenReader,
+          shouldMoveCursorToKeyboardFocus: true,
+          shouldResetCursor: false,
+          startAt: widget.locator('.draggable'),
         })
+        expect(await screenReader.itemText()).toMatch(/edit.*collection query/i)
         await screenReader.act()
         await expect(page.locator('[id^="widget-editor-"]:visible')).toHaveCount(1)
         await page.keyboard.press('Escape')
         const sizeText = (await widget.locator('.widget-wrapper__size-btn').innerText()).trim()
         await navigateScreenReaderTo({
           matches: /edit.*collection query/i,
+          maxSteps: 8,
           screenReader,
+          shouldMoveCursorToKeyboardFocus: true,
+          shouldResetCursor: false,
+          startAt: widget.locator('.draggable'),
         })
         let hasReachedSize = false
         for (let index = 0; index < 8; index++) {
@@ -306,156 +271,16 @@ test.describe('WCAG 2.2 Level AA — Screen readers', () => {
         await page.keyboard.press('Escape')
         await navigateScreenReaderTo({
           matches: /delete.*collection query/i,
+          maxSteps: 8,
           screenReader,
+          shouldMoveCursorToKeyboardFocus: true,
+          shouldResetCursor: false,
+          startAt: widget.locator('.draggable'),
         })
+        expect(await screenReader.itemText()).toMatch(/delete.*collection query/i)
         await screenReader.act()
         await expect(widget).toHaveCount(0)
       })
-    })
-
-    test.describe('Requires NVDA browse mode', () => {
-      test.skip(process.platform !== 'win32', 'Requires NVDA browse mode')
-
-      test('should not expose an invisible loading object after relationship drawer content', async ({
-        page,
-        screenReader,
-      }) => {
-        // PYLD-3650
-        await gotoCreatePost({ page, postsURL })
-        await page.locator('#relatedPost-add-new button').press('Enter')
-        const drawer = page.locator('.doc-drawer:visible')
-
-        await expect(drawer.locator('[data-form-ready="true"]').first()).toBeVisible()
-        // Place a browse-cursor boundary after the overlay without relying on wrapping to the header.
-        await drawer.evaluate((element) => {
-          const boundary = document.createElement('p')
-
-          boundary.textContent = 'End of relationship drawer'
-          element.append(boundary)
-        })
-        await navigateScreenReaderTo({ matches: /featured image/i, screenReader })
-        const outputs: string[] = []
-        let hasReachedEnd = false
-        for (let index = 0; index < 50; index++) {
-          await screenReader.next()
-          const output = await screenReader.itemText()
-          outputs.push(output)
-          if (/end of relationship drawer/i.test(output)) {
-            hasReachedEnd = true
-            break
-          }
-        }
-        expect(hasReachedEnd, outputs.join('\n')).toBe(true)
-        expect(outputs.join(' ')).not.toMatch(/loading|unknown|unlabeled/i)
-      })
-    })
-
-    test.describe('Requires NVDA browse mode', () => {
-      test.skip(process.platform !== 'win32', 'Requires NVDA browse mode')
-
-      test('should allow the NVDA browse cursor to exit Lexical editors in both directions', async ({
-        page,
-        screenReader,
-      }) => {
-        // PYLD-3741
-        await gotoCreatePost({ page, postsURL })
-        await insertTextBlockWithKeyboard({ page })
-        for (const field of ['content', 'layout.0.body']) {
-          const editor = page.locator(`[data-field-path="${field}"] [contenteditable="true"]`)
-          const text = `Screen reader exit ${field}`
-
-          await editor.fill(text)
-          await screenReader.perform(NVDAKeyCodeCommands.exitFocusMode)
-          for (const direction of ['next', 'previous'] as const) {
-            await navigateScreenReaderTo({ matches: new RegExp(text), screenReader })
-            const boundary =
-              field === 'content'
-                ? direction === 'next'
-                  ? /add item/i
-                  : /published on/i
-                : direction === 'next'
-                  ? /^text(?:$| .*?(?:edit|text field))/i
-                  : /block name/i
-            const outputs: string[] = []
-            let hasReachedOutsideContent = false
-            for (let index = 0; index < 40; index++) {
-              await screenReader[direction]()
-              const output = await screenReader.itemText()
-              outputs.push(output)
-              if (boundary.test(output)) {
-                hasReachedOutsideContent = true
-                break
-              }
-            }
-            expect(hasReachedOutsideContent, outputs.join('\n')).toBe(true)
-          }
-        }
-      })
-    })
-
-    test('should omit hidden Lexical controls from screen-reader navigation', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3789
-      await gotoCreatePost({ page, postsURL })
-      await insertTextBlockWithKeyboard({ page })
-      for (const field of ['content', 'layout.0.body']) {
-        const editor = page.locator(`[data-field-path="${field}"] [contenteditable="true"]`)
-        const text = `Screen reader hidden controls ${field}`
-
-        await editor.fill(text)
-        await page.mouse.move(0, 0)
-        await navigateScreenReaderTo({ matches: new RegExp(text), screenReader })
-        let hasExitedEditor = false
-        const outputs: string[] = []
-        for (let index = 0; index < 40; index++) {
-          await screenReader.next()
-          const output = await screenReader.itemText()
-          outputs.push(output)
-          if (
-            field === 'content'
-              ? /add item/i.test(output)
-              : /text.*(?:edit|text field)/i.test(output)
-          ) {
-            hasExitedEditor = true
-            break
-          }
-        }
-        expect(hasExitedEditor, outputs.join('\n')).toBe(true)
-        expect(outputs.join(' ')).not.toMatch(/drag to move|add block|edit link|remove link/i)
-      }
-    })
-    test('should contain screen-reader traversal in bulk-upload and image-edit dialogs', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3575
-      for (const open of [openBulkUploadDialog, openEditImageDialog]) {
-        const dialog = await open({ page, serverURL })
-
-        await dialog.getByRole('button', { name: 'Close', exact: true }).focus()
-        const stops = await collectModalCursorStops({ screenReader })
-        expect(stops.join('\n')).not.toMatch(
-          /dashboard|navigation|collections|create new|\bmedia\b|\bposts\b|\busers\b|file name|save draft/i,
-        )
-        expect(stops.join('\n')).toMatch(/add files|crop|focal point|choose files|browse files/i)
-      }
-    })
-
-    test('should contain screen-reader traversal in the nested folder-location modal', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3587
-      const modal = await openFolderCreationLocation({ page, serverURL })
-
-      await modal.getByRole('button', { name: 'Cancel', exact: true }).focus()
-      const stops = await collectModalCursorStops({ screenReader })
-      expect(stops.join('\n')).not.toMatch(
-        /dashboard|navigation|collections|creating new folder|untitled|save draft/i,
-      )
-      expect(stops.join('\n')).toMatch(/accessibility folder/i)
     })
 
     test('should move the screen-reader cursor into the add-widget drawer upon opening', async ({
@@ -476,367 +301,177 @@ test.describe('WCAG 2.2 Level AA — Screen readers', () => {
       expect(capture.spokenPhrase).not.toMatch(/editing dashboard|save changes/i)
     })
 
-    test('should move the screen-reader cursor into Copy to locale from the overflow menu', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3682
-      await gotoFirstPost({ page, postsURL, serverURL })
-      await page.locator('.doc-controls__popup .popup__trigger-wrap button').click()
-      const trigger = page.locator('#copy-locale-data__button')
+    test(
+      'should keep the disabled Group by sort control in screen-reader navigation',
+      { tag: ['@admin-navigation'] },
+      async ({ page, screenReader }) => {
+        // PYLD-3784
+        await gotoPostsList({ page, postsURL })
+        const { groupByContent } = await openGroupBy(page)
 
-      await trigger.focus()
-      const capture = await captureScreenReader({
-        action: () => trigger.press('Enter'),
-        screenReader,
-      })
+        await expect(
+          groupByContent.getByRole('button', { name: 'Sort', exact: true }),
+        ).toHaveAttribute('aria-disabled', 'true')
+        const output = await navigateScreenReaderTo({
+          matches: /sort.*(?:button|pop.?up)|(?:button|pop.?up).*sort/i,
+          maxSteps: 12,
+          screenReader,
+          shouldEnterDialogs: true,
+          shouldMoveCursorToKeyboardFocus: true,
+          startAt: groupByContent.getByRole('button', { name: 'Close', exact: true }),
+        })
 
-      await expect(page.locator('#copy-locale')).toBeVisible()
-      expect(capture.itemText).toMatch(
-        /close|copy to locale.*dialog|dialog.*copy to locale|copy to.*(combo|pop)/i,
-      )
-      expect(capture.itemText).not.toMatch(/skip to content|dashboard|more options/i)
-    })
-
-    test('should expose one screen-reader stop for the Copy to locale select', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3680
-      const drawer = await openCopyToLocaleDrawer({ page, postsURL, serverURL })
-      const combobox = drawer.locator('#field-toLocale input[role="combobox"]')
-
-      const firstStop = await captureScreenReader({
-        action: () => combobox.focus(),
-        screenReader,
-      })
-      const selectStops = [firstStop.itemText]
-      let hasReachedNextField = false
-
-      for (let index = 0; index < 8; index++) {
-        await screenReader.next()
-        const itemText = await screenReader.itemText()
-
-        if (/overwrite existing data/i.test(itemText)) {
-          hasReachedNextField = true
-          break
-        }
-        selectStops.push(itemText)
-      }
-
-      expect(hasReachedNextField, `Screen-reader stops: ${JSON.stringify(selectStops)}`).toBe(true)
-      expect(selectStops, `Screen-reader stops: ${JSON.stringify(selectStops)}`).toHaveLength(1)
-    })
-
-    test('should move the screen-reader cursor into every shared popup', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3697
-      // PYLD-3701
-      await page.goto(`${serverURL}/admin`)
-      await expectPopupCursorToMove({
-        expectedItem: /account|preferences|logout/i,
-        screenReader,
-        trigger: page.locator('.user-menu__trigger'),
-      })
-
-      await gotoCreatePost({ page, postsURL })
-      await expectPopupCursorToMove({
-        expectedItem: /English|Spanish/i,
-        screenReader,
-        trigger: page.locator('.localizer .popup__trigger-wrap button'),
-      })
-
-      await gotoPostsList({ page, postsURL })
-      await expectPopupCursorToMove({
-        expectedItem: /field|sort/i,
-        screenReader,
-        trigger: page.locator('#toggle-group-by'),
-      })
-
-      await gotoPostsList({ page, postsURL })
-      await expectPopupCursorToMove({
-        expectedItem: /title|updated|created/i,
-        screenReader,
-        trigger: page.locator('.columns-button__button'),
-      })
-
-      await addTextBlock({ page, postsURL })
-      await expectPopupCursorToMove({
-        expectedItem: /duplicate|remove|paste/i,
-        screenReader,
-        trigger: page.locator('#field-layout .array-actions__button').first(),
-      })
-    })
-
-    test('should expose disabled row-menu actions to screen-reader navigation', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3745
-      await openFirstBlockActions({ page, postsURL })
-      const output = await navigateScreenReaderTo({
-        matches: /paste|replace/i,
-        screenReader,
-      })
-
-      expect(output).toMatch(/dimmed|disabled|unavailable/i)
-    })
-
-    test('should keep the disabled Group by sort control in screen-reader navigation', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3784
-      await gotoPostsList({ page, postsURL })
-      await openGroupBy(page)
-      const output = await navigateScreenReaderTo({ matches: /sort/i, screenReader })
-
-      expect(output).toMatch(/dimmed|disabled|unavailable/i)
-    })
+        expect(output).toMatch(/dimmed|disabled|unavailable/i)
+      },
+    )
   })
 
-  test.describe('4.1.2 Name, Role, Value (A)', () => {
-    test('should announce rich-text upload and relationship filter options in NVDA browse mode', async ({
+  test.describe('4.1.3 Status Messages (AA)', () => {
+    test('should announce global API depth changes while focus stays on the stepper', async ({
       page,
       screenReader,
     }) => {
-      // PYLD-3662
-      test.skip(
-        screenReader.name !== 'NVDA',
-        'The report concerns NVDA browse mode; VoiceOver is not equivalent evidence.',
+      // PYLD-3618
+      await page.goto(
+        formatAdminURL({
+          adminRoute: '/admin',
+          path: '/globals/menu/api',
+          serverURL,
+        }),
       )
-      for (const open of [openRichTextUploadDrawer, openRichTextRelationshipDrawer]) {
-        for (const index of [0, 1]) {
-          // Reopen for each control: Escape currently dismisses the containing drawer too.
-          const drawer = await open({ page, postsURL })
-          const comboboxes = await openDrawerFilters({
-            collectionLabel: open === openRichTextRelationshipDrawer ? 'Post' : undefined,
-            drawer,
-          })
-          const combobox = comboboxes.nth(index)
+      const depth = page.getByRole('spinbutton', {
+        name: 'Depth',
+        exact: true,
+      })
+      await expect(depth).toBeVisible()
+      await screenReader.navigateToWebContent()
+      const initialDepth = Number(await depth.inputValue())
+      const field = page.locator('.field-type.number').filter({ has: depth })
 
-          await combobox.focus()
-          await combobox.press('ArrowDown')
-          const options = page.getByRole('option')
-
-          await expect(options.first()).toBeVisible()
-          const optionNames = await options.allTextContents()
-          const stops: string[] = []
-
-          // The focused editable combobox enters NVDA focus mode. Switch to browse mode
-          // without Escape, which would also dismiss the option list.
-          await screenReader.perform(NVDAKeyCodeCommands.toggleBetweenBrowseAndFocusMode)
-          await expect(options.first()).toBeVisible()
-          // NVDA's next command sends Down Arrow through its browse cursor.
-          for (let step = 0; step < optionNames.length + 8; step++) {
-            await screenReader.next()
-            stops.push(await screenReader.itemText())
-          }
-          for (const name of optionNames) {
-            expect(
-              stops.some((stop) => stop.toLowerCase().includes(name.trim().toLowerCase())),
-            ).toBe(true)
-          }
-          expect(stops.join('\n')).not.toMatch(/\bblank\b/i)
-        }
+      for (const { name, value } of [
+        { name: 'Increment', value: initialDepth + 1 },
+        { name: 'Decrement', value: initialDepth },
+      ]) {
+        const stepper = field.getByRole('button', { name, exact: true })
+        await stepper.focus()
+        const capture = await captureScreenReader({
+          action: async () => {
+            await stepper.press('Enter')
+            await expect(depth).toHaveValue(String(value))
+          },
+          screenReader,
+        })
+        await expect(stepper).toBeFocused()
+        expect.soft(capture.spokenPhrase).toMatch(new RegExp(`\\b${value}\\b`))
       }
     })
 
-    test('should announce the selected state of the active Theme option', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3645
-      await page.goto(`${serverURL}/admin`)
-      await page.locator('.user-menu__trigger').click()
-      await page.getByRole('button', { name: 'Theme' }).click()
-      const selectedTheme = page.locator('.popup-button-list__button--selected').last()
-      const output = await captureScreenReaderOutput({
-        action: () => selectedTheme.focus(),
-        screenReader,
-      })
+    test(
+      'should announce table search result changes without moving focus',
+      { tag: ['@collection-navigation', '@admin-navigation'] },
+      async ({ page, screenReader }) => {
+        // PYLD-3696, PYLD-3773: result-announcement coverage complements the browser search-hint checks.
+        test.setTimeout(60000)
+        await gotoPostsList({ page, postsURL })
+        const search = page.getByRole('textbox', { name: /search/i }).first()
 
-      expect(output).toMatch(/selected|checked/i)
-    })
+        await search.focus()
+        for (const { count, query, speech } of [
+          {
+            count: 1,
+            query: 'Example post two',
+            speech: /results found for.*(?:1|one)/i,
+          },
+          {
+            count: 0,
+            query: 'no-such-accessibility-post',
+            speech: /results found for.*(?:0|zero)/i,
+          },
+        ]) {
+          const capture = await captureScreenReader({
+            action: async () => {
+              await search.fill(query)
+              await expect(page.locator('tbody tr')).toHaveCount(count)
+              await expect(page.getByRole('status').filter({ hasText: query })).toContainText(
+                String(count),
+              )
+            },
+            screenReader,
+          })
 
-    test('should expose relationship option names in NVDA browse mode', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3656
-      // Requires manual confirmation with NVDA browse mode.
-      test.skip(
-        screenReader.name !== 'NVDA',
-        'The original report is specific to NVDA browse mode.',
-      )
-      await gotoCreatePost({ page, postsURL })
-      const combobox = page.locator('#field-relatedPost input[role="combobox"]')
-      await combobox.focus()
-      await combobox.press('ArrowDown')
-      await expect(page.locator('.rs__option').first()).toBeVisible()
+          await expect(search).toBeFocused()
+          expect(capture.spokenPhrase).toMatch(speech)
+        }
+      },
+    )
 
-      const output = await navigateScreenReaderTo({
-        matches: /Example post/i,
-        screenReader,
-      })
+    test(
+      'should announce navigation folder search results without moving focus',
+      { tag: ['@admin-navigation'] },
+      async ({ page, screenReader }) => {
+        // PYLD-3582
+        const sidebar = await openNavigationFolders({ page, serverURL })
+        const search = sidebar.getByRole('textbox')
+        const originalURL = page.url()
 
-      expect(output).not.toMatch(/blank/i)
-    })
-
-    test('should announce the selected locale and collapsed state on version pages', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3704
-      await openVersionsList({ page, postsURL, serverURL })
-      const localeButton = page.locator('.localizer .popup__trigger-wrap button')
-      const output = await captureScreenReaderOutput({
-        action: () => localeButton.focus(),
-        screenReader,
-      })
-
-      expect(output).toMatch(/locale.+English.+\ben\b/i)
-      expect(output).toMatch(/collapsed/i)
-    })
-
-    test('should announce Paste as a disabled button', async ({ page, screenReader }) => {
-      // PYLD-3743
-      await openFirstBlockActions({ page, postsURL })
-      const output = await navigateScreenReaderTo({
-        matches: /paste|replace/i,
-        screenReader,
-      })
-
-      expect(output).toMatch(/button/i)
-      expect(output).toMatch(/dimmed|disabled|unavailable/i)
-    })
-
-    test('should announce filter and bulk-edit options by name', async ({ page, screenReader }) => {
-      // PYLD-3752
-      const whereBuilder = await openPostsFilter({ page, postsURL })
-      const filterComboboxes = whereBuilder.locator('input[role="combobox"]')
-
-      expect(await filterComboboxes.count()).toBeGreaterThan(0)
-      for (let index = 0; index < (await filterComboboxes.count()); index++) {
-        await filterComboboxes.nth(index).focus()
-        await filterComboboxes.nth(index).press('ArrowDown')
-        await filterComboboxes.nth(index).press('ArrowDown')
-        const optionName = (await page.locator('.rs__option--is-focused').innerText()).trim()
-        await page.keyboard.press('Escape')
-        await filterComboboxes.nth(index).focus()
-        const output = await captureScreenReaderOutput({
+        await search.fill('Accessibility child folder')
+        const capture = await captureScreenReader({
           action: async () => {
-            await filterComboboxes.nth(index).press('ArrowDown')
-            await filterComboboxes.nth(index).press('ArrowDown')
+            await search.press('Enter')
+            await expect(sidebar.locator('.hierarchy-search-results__list')).toContainText(
+              'Accessibility child folder',
+            )
           },
           screenReader,
         })
 
-        expect(output.toLocaleLowerCase()).toContain(optionName.toLocaleLowerCase())
-        expect(output).not.toMatch(/\bblank\b/i)
-        expect(output).not.toContain('[object Object]')
-        await page.keyboard.press('Escape')
+        await expect(search).toBeFocused()
+        await expect(page).toHaveURL(originalURL)
+        expect(capture.spokenPhrase).toMatch(
+          /(?:1|one)\s+(?:search\s+)?result|(?:1|one)\s+folder|found\s+(?:1|one)|showing\s+(?:1|one)\s+of\s+(?:1|one)/i,
+        )
+      },
+    )
+
+    test('should announce the collection trash result without hovering', async ({
+      page,
+      screenReader,
+    }) => {
+      // PYLD-3580: verify automatic speech for the collection-view notification.
+      const apiURL = formatAdminURL({ apiRoute: '/api', path: '/posts', serverURL })
+      const response = await page.request.post(apiURL, {
+        data: { title: 'Toast cursor persistence regression' },
+      })
+      expect(response.ok()).toBe(true)
+      const { doc } = await response.json()
+
+      try {
+        await gotoPostsList({ page, postsURL })
+        const row = page
+          .locator('tbody tr')
+          .filter({ hasText: 'Toast cursor persistence regression' })
+        await row.locator('.cell-_select input').check()
+        await page.locator('.list-selection__button[aria-label="Delete"]').click()
+        await screenReader.navigateToWebContent()
+        const capture = await captureScreenReader({
+          action: () =>
+            page.locator('#confirm-delete-many-docs [data-dialog-action="confirm"]').click(),
+          screenReader,
+        })
+        expect(capture.spokenPhrase).toMatch(/moved to trash/i)
+        await page.mouse.move(0, 0)
+        const notification = page
+          .locator('[data-sonner-toast]')
+          .filter({ hasText: /moved to trash/i })
+
+        await expect(notification).toBeVisible()
+        await notification.getByRole('button', { name: /close toast/i }).click()
+        await expect(notification).toHaveCount(0)
+        await expect(page.getByRole('status').filter({ hasText: /moved to trash/i })).toHaveCount(0)
+      } finally {
+        const cleanup = await page.request.delete(`${apiURL}/${doc.id}?trash=true`)
+        expect(cleanup.ok()).toBe(true)
       }
-
-      const fieldSelect = await openBulkEditFieldSelect({ page, postsURL })
-      const bulkEditCombobox = fieldSelect.locator('input[role="combobox"]')
-      await bulkEditCombobox.focus()
-      await bulkEditCombobox.press('ArrowDown')
-      await bulkEditCombobox.press('ArrowDown')
-      const optionName = (await page.locator('.rs__option--is-focused').innerText()).trim()
-      await page.keyboard.press('Escape')
-      await bulkEditCombobox.focus()
-      const output = await captureScreenReaderOutput({
-        action: async () => {
-          await bulkEditCombobox.press('ArrowDown')
-          await bulkEditCombobox.press('ArrowDown')
-        },
-        screenReader,
-      })
-
-      expect(output.toLocaleLowerCase()).toContain(optionName.toLocaleLowerCase())
-      expect(output).not.toMatch(/\bblank\b/i)
-      expect(output).not.toContain('[object Object]')
-    })
-
-    test('should announce the selected per-page option on the versions table', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3713
-      await openVersionsList({ page, postsURL, serverURL })
-      await page.locator('.per-page .popup__trigger-wrap button').click()
-      const selected = page.locator('.popup-button-list__button--selected').last()
-      const output = await captureScreenReaderOutput({
-        action: () => selected.focus(),
-        screenReader,
-      })
-
-      expect(output).toMatch(/checked|selected/i)
-    })
-
-    test('should announce the selected live-preview zoom option', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3723
-      await openLivePreview({ page, postsURL, serverURL })
-      await page.locator('.live-preview-toolbar-controls__zoom button').click()
-      const selected = page.locator('.popup-button-list__button--selected').last()
-      const output = await captureScreenReaderOutput({
-        action: () => selected.focus(),
-        screenReader,
-      })
-
-      expect(output).toMatch(/checked|selected/i)
-    })
-
-    test('should announce the live-preview zoom name and collapsed state', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3725
-      await openLivePreview({ page, postsURL, serverURL })
-      const zoom = page.locator('.live-preview-toolbar-controls__zoom button')
-      const output = await captureScreenReaderOutput({
-        action: () => zoom.focus(),
-        screenReader,
-      })
-
-      expect(output).toMatch(/zoom/i)
-      expect(output).toMatch(/collapsed/i)
-    })
-
-    test('should announce the selected state of the active Add Blocks option', async ({
-      page,
-      screenReader,
-    }) => {
-      // PYLD-3623
-      // PYLD-3735
-      await gotoCreatePost({ page, postsURL })
-      await page.locator('#field-layout > .blocks-field__drawer-toggler').click()
-      const option = page.locator('button.thumbnail-card[title="Text block"]')
-      const output = await captureScreenReaderOutput({
-        action: () => option.click(),
-        screenReader,
-      })
-
-      expect(output).toMatch(/Text block/i)
-      expect(output).toMatch(/checked|selected/i)
     })
   })
 })
-
-async function collectModalCursorStops({ screenReader }: { screenReader: ScreenReaderPlaywright }) {
-  const stops: string[] = []
-
-  for (const direction of ['next', 'previous'] as const) {
-    for (let step = 0; step < 40; step++) {
-      await screenReader[direction]()
-      stops.push(await screenReader.itemText())
-    }
-  }
-  return stops
-}

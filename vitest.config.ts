@@ -4,6 +4,10 @@ import fs from 'fs'
 import { playwright } from '@vitest/browser-playwright'
 import { defaultExclude, defineConfig } from 'vitest/config'
 
+import { prepareUpgradeSources } from './tools/upgrade/prepare.mjs'
+
+prepareUpgradeSources()
+
 // Use process.cwd() to be safe in both CJS and ESM contexts within Vitest
 const ROOT_DIR = process.cwd()
 const figmaPath =
@@ -72,7 +76,7 @@ export default defineConfig({
           include: [
             'packages/**/*.spec.ts',
             'tools/**/*.spec.ts',
-            'test/benchmark-blocks/**/*.unit.spec.ts',
+            'test/**/*.unit.spec.ts',
             '.github/scripts/**/*.spec.mjs',
           ],
           name: 'unit',
@@ -81,6 +85,9 @@ export default defineConfig({
         },
       },
       {
+        optimizeDeps: {
+          include: ['monaco-editor'],
+        },
         resolve: {
           dedupe: ['react', 'react-dom'],
         },

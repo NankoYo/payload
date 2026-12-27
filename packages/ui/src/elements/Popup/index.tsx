@@ -3,12 +3,25 @@ import type { AriaAttributes, AriaRole, CSSProperties } from 'react'
 
 export * as PopupList from './PopupButtonList/index.js'
 
-import React, { createContext, use, useCallback, useEffect, useId, useRef, useState } from 'react'
+import React, {
+  createContext,
+  use,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
 
 import { useEffectEvent } from '../../hooks/useEffectEvent.js'
+import { useModalFocus } from '../../providers/ModalFocus/index.js'
 import { ThemeProvider } from '../../providers/Theme/index.js'
+import { isComposedDescendant } from '../../utilities/shadowDom.js'
 import './index.css'
 import { type PopupButtonRenderProps, PopupTrigger } from './PopupTrigger/index.js'
+import { createSubmenuScope, type SubmenuScope } from './SubmenuScope.js'
+import { useSubmenuPointerIntent } from './useSubmenuPointerIntent.js'
 
 const baseClass = 'popup'
 
@@ -16,6 +29,7 @@ type PopupContextValue = {
   closePopupChain: (options?: { restoreFocus?: boolean }) => void
   popupRef: React.RefObject<HTMLDivElement | null>
   popupRole?: AriaRole
+  submenuScope: SubmenuScope
 }
 
 const PopupContext = createContext<null | PopupContextValue>(null)
@@ -61,10 +75,13 @@ export type PopupProps = {
   forceOpen?: boolean
   /**
    * Preferred horizontal alignment of the popup, if there is enough space available.
+   * Nested menu popups use 'left' and 'right' as their preferred side instead.
+   * When omitted, nested menu popups prefer the right side.
    *
    * @default 'left'
    */
   horizontalAlign?: 'center' | 'left' | 'right'
+  hoverSubmenu?: boolean
   id?: string
   initActive?: boolean
   noBackground?: boolean
@@ -133,7 +150,8 @@ export const Popup: React.FC<PopupProps> = (props) => {
     className,
     disabled,
     forceOpen,
-    horizontalAlign = 'left',
+    horizontalAlign: horizontalAlignProp,
+    hoverSubmenu = false,
     initActive = false,
     noBackground,
     onToggleClose,
@@ -152,7 +170,21 @@ export const Popup: React.FC<PopupProps> = (props) => {
   } = props
 
   const popupRef = useRef<HTMLDivElement>(null)
+  const containerRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLDivElement>(null)
+  const { registerPopup } = useModalFocus()
+  const getTrigger = useCallback(
+    () => triggerRef.current?.querySelector<HTMLElement>('button, [tabindex="0"]') ?? null,
+    [],
+  )
+
+  useLayoutEffect(() => {
+    const container = containerRef.current
+
+    if (container) {
+      return registerPopup({ container, getTrigger })
+    }
+  }, [getTrigger, registerPopup])
   const generatedContentId = useId()
   const contentId = `${id || generatedContentId}-content`
 
@@ -165,33 +197,47 @@ export const Popup: React.FC<PopupProps> = (props) => {
 
   const parentPopup = use(PopupContext)
   const popupRole = (popupType === true ? 'menu' : popupType || undefined) as AriaRole | undefined
+  const submenuScope = useState(() => createSubmenuScope())[0]
+  const isSubmenu = parentPopup?.popupRole === 'menu' && popupRole === 'menu'
+  const horizontalAlign = horizontalAlignProp ?? 'left'
+  const resolvedSide =
+    side ?? (isSubmenu ? (horizontalAlignProp === 'left' ? 'left' : 'right') : undefined)
 
   const [active, setActiveInternal] = useState(initActive)
   const [isOnTop, setIsOnTop] = useState(verticalAlign === 'top')
 
   const setActive = useCallback(
-    (isActive: boolean, viaKeyboard = false) => {
+    (isActive: boolean, viaKeyboard = false, coordinateParent = true) => {
       if (isActive) {
         openedViaKeyboardRef.current = viaKeyboard
+        if (coordinateParent && isSubmenu) {
+          parentPopup.submenuScope.requestOpen({
+            id: contentId,
+            viaKeyboard,
+          })
+          return
+        }
         onToggleOpen?.(true)
       } else {
         onToggleClose?.()
+        submenuScope.closeActiveBranch()
+        parentPopup?.submenuScope.release(contentId)
       }
       setActiveInternal(isActive)
     },
-    [onToggleClose, onToggleOpen],
+    [contentId, isSubmenu, onToggleClose, onToggleOpen, parentPopup, submenuScope],
   )
 
   const closePopup = useCallback(
     ({ restoreFocus = true }: { restoreFocus?: boolean } = {}) => {
-      const trigger = triggerRef.current?.querySelector<HTMLElement>('button, [tabindex="0"]')
+      const trigger = getTrigger()
 
       setActive(false)
       if (restoreFocus) {
         requestAnimationFrame(() => trigger?.focus())
       }
     },
-    [setActive],
+    [getTrigger, setActive],
   )
   const close = useCallback(() => closePopup(), [closePopup])
   const closePopupChain = useCallback(
@@ -206,6 +252,80 @@ export const Popup: React.FC<PopupProps> = (props) => {
     },
     [closePopup, parentPopup],
   )
+
+  const openFromParent = useCallback(
+    (viaKeyboard: boolean) => setActive(true, viaKeyboard, false),
+    [setActive],
+  )
+
+  const closeFromPointer = useCallback(() => {
+    const hasFocus = popupRef.current?.matches(':focus-within')
+    const trigger = triggerRef.current?.querySelector<HTMLElement>('[aria-haspopup="menu"]')
+
+    closePopup({ restoreFocus: false })
+    if (hasFocus) {
+      trigger?.focus()
+    }
+  }, [closePopup])
+
+  const pointerIntent = useSubmenuPointerIntent({
+    active,
+    contentRef: popupRef,
+    enabled: isSubmenu && hoverSubmenu,
+    onClose: closeFromPointer,
+    onOpen: () =>
+      parentPopup?.submenuScope.requestOpen({
+        id: contentId,
+        viaPointer: true,
+      }),
+    onSafeAreaExpire: ({ x, y }) => {
+      const parentContent = parentPopup?.popupRef.current
+
+      const root = parentContent?.getRootNode() as
+        | ({ elementFromPoint?: Document['elementFromPoint'] } & Node)
+        | undefined
+
+      const target =
+        typeof root?.elementFromPoint === 'function'
+          ? root.elementFromPoint(x, y)
+          : parentContent?.ownerDocument.elementFromPoint(x, y)
+
+      if (parentContent && target?.closest(POPUP_CONTENT_SELECTOR) === parentContent) {
+        const trigger = target
+          .closest('.popup__submenu-hover-watch')
+          ?.querySelector<HTMLElement>('[aria-haspopup="menu"][aria-controls]')
+        const siblingId = trigger?.getAttribute('aria-controls')
+
+        if (siblingId && trigger?.getAttribute('aria-disabled') !== 'true') {
+          parentPopup?.submenuScope.requestOpen({ id: siblingId })
+          return
+        }
+      }
+
+      closeFromPointer()
+    },
+    triggerRef,
+  })
+
+  const submenuCallbacks = useRef({ closeFromPointer, openFromParent })
+  const parentSubmenuScope = parentPopup?.submenuScope
+
+  useEffect(() => {
+    submenuCallbacks.current = { closeFromPointer, openFromParent }
+  }, [closeFromPointer, openFromParent])
+
+  useEffect(() => {
+    if (!isSubmenu || !parentSubmenuScope) {
+      return
+    }
+
+    return parentSubmenuScope.register({
+      id: contentId,
+      closeBranch: () => submenuCallbacks.current.closeFromPointer(),
+      isPointerProtected: pointerIntent.isProtected,
+      open: (viaKeyboard) => submenuCallbacks.current.openFromParent(viaKeyboard),
+    })
+  }, [contentId, isSubmenu, parentSubmenuScope, pointerIntent.isProtected])
 
   // /////////////////////////////////////
   // Position Calculation
@@ -234,7 +354,7 @@ export const Popup: React.FC<PopupProps> = (props) => {
     let left: number
     let caretLeft: number
 
-    if (side) {
+    if (resolvedSide) {
       // /////////////////////////////////////
       // Side Positioning
       // Places the popup to the left or right of the parent popup (not just the trigger),
@@ -242,8 +362,15 @@ export const Popup: React.FC<PopupProps> = (props) => {
       // viewport space.
       // /////////////////////////////////////
 
-      // Top: align with trigger top, clamped to viewport
-      top = triggerRect.top
+      const scrollContainer = popup.querySelector<HTMLElement>(
+        `:scope > .${baseClass}__scroll-container`,
+      )
+      const popupPaddingTop = scrollContainer
+        ? Number.parseFloat(window.getComputedStyle(scrollContainer).paddingTop) || 0
+        : 0
+
+      // Align the first menu item with the trigger by accounting for the popup's top padding.
+      top = triggerRect.top - popupPaddingTop
       const maxTop = window.innerHeight - popupRect.height - offset
       top = Math.max(offset, Math.min(top, maxTop))
 
@@ -253,7 +380,7 @@ export const Popup: React.FC<PopupProps> = (props) => {
         ? parentPopup.popupRef.current.getBoundingClientRect()
         : triggerRect
 
-      if (side === 'left') {
+      if (resolvedSide === 'left') {
         left = anchorRect.left - popupRect.width - sideOffset
         if (left < offset) {
           // flip to right side
@@ -366,6 +493,7 @@ export const Popup: React.FC<PopupProps> = (props) => {
     if (popup.style.getPropertyValue('--caret-left') !== newCaretLeft) {
       popup.style.setProperty('--caret-left', newCaretLeft)
     }
+    pointerIntent.updateSafeArea()
   })
 
   // /////////////////////////////////////
@@ -377,18 +505,22 @@ export const Popup: React.FC<PopupProps> = (props) => {
   // /////////////////////////////////////
 
   const handleClickOutside = useEffectEvent((e: MouseEvent) => {
-    const target = e.target as Node
-    const isOutsidePopup = !popupRef.current?.contains(target)
-    const isOutsideTrigger = !triggerRef.current?.contains(target)
+    const path = e.composedPath()
+    const isOutsidePopup = !path.some((target) => target === popupRef.current)
+    const isOutsideTrigger = !path.some((target) => target === triggerRef.current)
 
     // Check if click is inside a popup portal
-    const clickedPopupContent = (target as Element).closest?.('.popup__content')
+    const clickedPopupContent = path.find(
+      (target): target is Element =>
+        target instanceof Element && target.classList.contains('popup__content'),
+    )
 
     // If the clicked popup contains this popup's trigger, it's a parent popup
     // and we should close. If it doesn't contain our trigger, it's a child popup
     // and we should stay open to avoid closing parent when interacting with child.
     const isInsideChildPopup =
-      clickedPopupContent && !clickedPopupContent.contains(triggerRef.current)
+      clickedPopupContent &&
+      !isComposedDescendant({ ancestor: clickedPopupContent, element: triggerRef.current })
 
     if (isOutsidePopup && isOutsideTrigger && !isInsideChildPopup) {
       setActive(false)
@@ -410,7 +542,17 @@ export const Popup: React.FC<PopupProps> = (props) => {
       return
     }
 
-    const activePopup = document.activeElement?.closest(`.${baseClass}__content`)
+    // Navigation candidates and their focused element must share a DOM root.
+    const root = popup.getRootNode() as Document | ShadowRoot
+    const activeElement = root.activeElement
+
+    const activePopup = e
+      .composedPath()
+      .find(
+        (target): target is Element =>
+          target instanceof Element && target.classList.contains(`${baseClass}__content`),
+      )
+
     if (activePopup && activePopup !== popup) {
       return
     }
@@ -418,6 +560,24 @@ export const Popup: React.FC<PopupProps> = (props) => {
     if (e.key === 'Escape') {
       e.preventDefault()
       e.stopPropagation()
+      closePopup()
+      return
+    }
+
+    if (e.key === 'ArrowRight' && popupRole === 'menu') {
+      const trigger = activeElement?.closest<HTMLElement>(`.${baseClass}__trigger-wrap`)
+
+      const nestedTrigger = trigger?.querySelector<HTMLElement>('button, [role="menuitem"]')
+
+      if (nestedTrigger) {
+        e.preventDefault()
+        nestedTrigger.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Enter' }))
+        return
+      }
+    }
+
+    if (e.key === 'ArrowLeft' && parentPopup) {
+      e.preventDefault()
       closePopup()
       return
     }
@@ -438,7 +598,8 @@ export const Popup: React.FC<PopupProps> = (props) => {
       if (menuItems.length > 0) {
         e.preventDefault()
 
-        const currentIndex = menuItems.findIndex((item) => item === document.activeElement)
+        const currentIndex = menuItems.findIndex((item) => item === activeElement)
+
         const nextIndex =
           e.key === 'Home'
             ? 0
@@ -468,7 +629,7 @@ export const Popup: React.FC<PopupProps> = (props) => {
 
       e.preventDefault()
 
-      const currentIndex = focusable.findIndex((el) => el === document.activeElement)
+      const currentIndex = focusable.findIndex((el) => el === activeElement)
       const goBackward = e.key === 'ArrowUp'
 
       let nextIndex: number
@@ -490,23 +651,28 @@ export const Popup: React.FC<PopupProps> = (props) => {
   // /////////////////////////////////////
 
   const handleActionableClick = useEffectEvent((e: MouseEvent) => {
-    const target = e.target as HTMLElement
+    const path = e
+      .composedPath()
+      .filter((target): target is Element => (target as Node).nodeType === Node.ELEMENT_NODE)
+    const popupIndex = popupRef.current ? path.indexOf(popupRef.current) : -1
 
-    // Allow opting out with data-popup-prevent-close attribute on element or ancestor
-    if (target.closest('[data-popup-prevent-close]')) {
+    if (popupIndex < 0 || path.some((target) => target.hasAttribute('data-popup-prevent-close'))) {
       return
     }
 
-    // Check if the clicked element or any ancestor is an actionable element
-    const actionable = target.closest('button, a[href], [role="button"], [role="menuitem"]')
-    if (actionable && popupRef.current?.contains(actionable)) {
-      if (actionable.closest(`.${baseClass}__content`) !== popupRef.current) {
-        return
-      }
-      // Don't close if clicking a nested popup's trigger — it will manage its own open state
-      if (actionable.closest(`.${baseClass}__trigger-wrap`)) {
-        return
-      }
+    const contentPath = path.slice(0, popupIndex)
+    const actionable = contentPath.find((target) =>
+      target.matches('button, a[href], [role="button"], [role="menuitem"]'),
+    )
+
+    // A nested popup or trigger handles its own activation.
+    const isNestedInteraction = contentPath.some(
+      (target) =>
+        target.matches(POPUP_CONTENT_SELECTOR) ||
+        target.classList.contains(`${baseClass}__trigger-wrap`),
+    )
+
+    if (actionable && !isNestedInteraction) {
       closePopup()
     }
   })
@@ -583,17 +749,47 @@ export const Popup: React.FC<PopupProps> = (props) => {
     // - keydown: handle keyboard navigation
     // /////////////////////////////////////
 
-    window.addEventListener('resize', updatePosition)
-    window.addEventListener('scroll', updatePosition, { capture: true, passive: true })
-    document.addEventListener('mousedown', handleClickOutside)
+    const ownerDocument = popup.ownerDocument
+    const ownerWindow = ownerDocument.defaultView
+    const scrollRoots: ShadowRoot[] = []
+    let ancestor: Node | null = popup
+
+    // Scroll events stay within their root, so every enclosing root needs a listener.
+    while (ancestor) {
+      if (ancestor.nodeType === Node.DOCUMENT_FRAGMENT_NODE && 'host' in ancestor) {
+        const root = ancestor as ShadowRoot
+
+        scrollRoots.push(root)
+        ancestor = root.host
+      } else {
+        const slot =
+          ancestor.nodeType === Node.ELEMENT_NODE ? (ancestor as Element).assignedSlot : null
+
+        ancestor = slot ?? ancestor.parentNode
+      }
+    }
+
+    ownerWindow?.addEventListener('resize', updatePosition)
+    ownerWindow?.addEventListener('scroll', updatePosition, { capture: true, passive: true })
+
+    for (const root of scrollRoots) {
+      root.addEventListener('scroll', updatePosition, { capture: true, passive: true })
+    }
+
+    ownerDocument.addEventListener('mousedown', handleClickOutside)
     popup.addEventListener('keydown', handleKeyDown)
     popup.addEventListener('click', handleActionableClick)
 
     return () => {
       cancelAnimationFrame(rafId)
-      window.removeEventListener('resize', updatePosition)
-      window.removeEventListener('scroll', updatePosition, { capture: true })
-      document.removeEventListener('mousedown', handleClickOutside)
+      ownerWindow?.removeEventListener('resize', updatePosition)
+      ownerWindow?.removeEventListener('scroll', updatePosition, { capture: true })
+
+      for (const root of scrollRoots) {
+        root.removeEventListener('scroll', updatePosition, { capture: true })
+      }
+
+      ownerDocument.removeEventListener('mousedown', handleClickOutside)
       popup.removeEventListener('keydown', handleKeyDown)
       popup.removeEventListener('click', handleActionableClick)
       if (popup.matches(':popover-open')) {
@@ -627,7 +823,7 @@ export const Popup: React.FC<PopupProps> = (props) => {
   )
 
   return (
-    <div className={[baseClass, className].filter(Boolean).join(' ')} id={id}>
+    <div className={[baseClass, className].filter(Boolean).join(' ')} id={id} ref={containerRef}>
       <div className={`${baseClass}__trigger-wrap`} ref={triggerRef}>
         {showOnHover ? (
           <div
@@ -639,56 +835,54 @@ export const Popup: React.FC<PopupProps> = (props) => {
           >
             {Trigger}
           </div>
+        ) : hoverSubmenu && isSubmenu ? (
+          <div {...pointerIntent.triggerProps} className={`${baseClass}__submenu-hover-watch`}>
+            {Trigger}
+          </div>
         ) : (
           Trigger
         )}
       </div>
 
-      <PopupContext value={{ closePopupChain, popupRef, popupRole }}>
-        <div
-          aria-label={popupAriaLabel}
-          className={
-            active
-              ? [
-                  `${baseClass}__content`,
-                  `${baseClass}--size-${size}`,
-                  side
-                    ? `${baseClass}--side-${side}`
-                    : isOnTop
-                      ? `${baseClass}--v-top`
-                      : `${baseClass}--v-bottom`,
-                  portalClassName,
-                ]
-                  .filter(Boolean)
-                  .join(' ')
-              : // Do not share any class names between active and disabled popups, to make sure
-                // tests do not accidentally target inactive popups.
-                `${baseClass}__hidden-content`
-          }
-          data-popup-id={id || undefined}
-          data-theme={theme === 'auto' ? undefined : theme}
-          id={contentId}
-          popover="manual"
-          ref={popupRef}
-          role={popupRole}
-        >
+      <PopupContext value={{ closePopupChain, popupRef, popupRole, submenuScope }}>
+        <ThemeProvider targetRef={popupRef} theme={theme === 'auto' ? undefined : theme}>
           <div
-            className={`${baseClass}__scroll-container${showScrollbar ? ` ${baseClass}__scroll-container--show-scrollbar` : ''}`}
+            {...pointerIntent.contentProps}
+            aria-label={popupAriaLabel}
+            className={
+              active
+                ? [
+                    `${baseClass}__content`,
+                    `${baseClass}--size-${size}`,
+                    resolvedSide
+                      ? `${baseClass}--side-${resolvedSide}`
+                      : isOnTop
+                        ? `${baseClass}--v-top`
+                        : `${baseClass}--v-bottom`,
+                    portalClassName,
+                  ]
+                    .filter(Boolean)
+                    .join(' ')
+                : // Do not share any class names between active and disabled popups, to make sure
+                  // tests do not accidentally target inactive popups.
+                  `${baseClass}__hidden-content`
+            }
+            data-popup-id={id || undefined}
+            data-theme={theme === 'auto' ? undefined : theme}
+            id={contentId}
+            popover="manual"
+            ref={popupRef}
+            role={popupRole}
           >
-            {theme === 'auto' ? (
-              <>
-                {render?.({ close })}
-                {children}
-              </>
-            ) : (
-              <ThemeProvider theme={theme}>
-                {render?.({ close })}
-                {children}
-              </ThemeProvider>
-            )}
+            <div
+              className={`${baseClass}__scroll-container${showScrollbar ? ` ${baseClass}__scroll-container--show-scrollbar` : ''}`}
+            >
+              {render?.({ close })}
+              {children}
+            </div>
+            {caret && !resolvedSide && <div className={`${baseClass}__caret`} />}
           </div>
-          {caret && !side && <div className={`${baseClass}__caret`} />}
-        </div>
+        </ThemeProvider>
       </PopupContext>
     </div>
   )
