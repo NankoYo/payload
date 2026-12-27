@@ -99,6 +99,12 @@ export type {
 export type { CustomUpload } from './elements/Upload.js'
 
 export type {
+  UploadToolbarActionsClientProps,
+  UploadToolbarActionsServerProps,
+  UploadToolbarActionsServerPropsOnly,
+} from './elements/UploadToolbarActions.js'
+
+export type {
   WithServerSidePropsComponent,
   WithServerSidePropsComponentProps,
 } from './elements/WithServerSideProps.js'
@@ -399,7 +405,6 @@ export type {
 
 export type {
   BaseVersionField,
-  DiffMethod,
   FieldDiffClientProps,
   FieldDiffServerProps,
   VersionField,
@@ -534,6 +539,7 @@ export type DocumentSlots = {
   Upload?: React.ReactNode
   UploadControls?: React.ReactNode
   UploadFilePreview?: React.ReactNode
+  UploadToolbarActions?: React.ReactNode
 }
 
 export type {
@@ -552,7 +558,13 @@ export type {
 
 export type { LanguageOptions } from './LanguageOptions.js'
 
-export type { RichTextAdapter, RichTextAdapterProvider, RichTextHooks } from './RichText.js'
+export type {
+  MarkdownRichTextAdapter,
+  MarkdownRichTextAdapterProvider,
+  RichTextAdapter,
+  RichTextAdapterProvider,
+  RichTextHooks,
+} from './RichText.js'
 
 export { type WidgetServerProps } from './views/dashboard.js'
 
@@ -638,8 +650,10 @@ export type {
   BeforeListTableClientProps,
   BeforeListTableServerProps,
   BeforeListTableServerPropsOnly,
+  CurrentHierarchyItem,
   HierarchyViewData,
   ListViewClientProps,
+  ListViewGroup,
   ListViewServerProps,
   ListViewServerPropsOnly,
   ListViewSlots,

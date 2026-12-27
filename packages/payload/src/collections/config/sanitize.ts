@@ -25,6 +25,7 @@ import { mergeBaseFields } from '../../fields/mergeBaseFields.js'
 import { buildFoldersHierarchy, buildTagsHierarchy } from '../../hierarchy/presets.js'
 import { sanitizeHierarchyCollection } from '../../hierarchy/sanitizeHierarchyCollection.js'
 import { uploadCollectionEndpoints } from '../../uploads/endpoints/index.js'
+import { withLegacyCloudUploadFileData } from '../../uploads/fileVersioning/storedFiles.js'
 import { getBaseUploadFields } from '../../uploads/getBaseFields.js'
 import { flattenAllFields } from '../../utilities/flattenAllFields.js'
 import { formatLabels } from '../../utilities/formatLabels.js'
@@ -42,6 +43,7 @@ import {
   createInheritedReadVersionsAccess,
 } from './defaults.js'
 import { sanitizeCompoundIndexes } from './sanitizeCompoundIndexes.js'
+import { validateUseAsThumbnail } from './useAsThumbnail.js'
 import { validateUseAsTitle } from './useAsTitle.js'
 
 /**
@@ -101,13 +103,27 @@ export const sanitizeCollection = (
   // Convert folders/tags to hierarchy
   // /////////////////////////////////
 
-  const presetCount = [sanitized.folders, sanitized.tags, sanitized.hierarchy].filter(
+  const hierarchyOptionCount = [sanitized.folders, sanitized.tags, sanitized.hierarchy].filter(
     Boolean,
   ).length
-  if (presetCount > 1) {
+  if (hierarchyOptionCount > 1) {
     throw new Error(
       `Collection "${sanitized.slug}": Only one of 'folders', 'tags', or 'hierarchy' can be specified`,
     )
+  }
+
+  if (hierarchyOptionCount > 0 && !sanitized.admin?.components?.Icon) {
+    let defaultIcon = '@payloadcms/ui#DiagramIcon'
+    if (sanitized.folders) {
+      defaultIcon = '@payloadcms/ui#FolderIcon'
+    } else if (sanitized.tags) {
+      defaultIcon = '@payloadcms/ui#TagIcon'
+    }
+
+    sanitized.admin = {
+      ...sanitized.admin,
+      components: { ...sanitized.admin?.components, Icon: defaultIcon },
+    }
   }
 
   if (sanitized.folders) {
@@ -393,12 +409,25 @@ export const sanitizeCollection = (
     })
 
     sanitized.fields = mergeBaseFields(sanitized.fields, uploadFields)
+    sanitized.hooks = {
+      ...sanitized.hooks,
+      beforeRead: [
+        ({ doc, req }) => withLegacyCloudUploadFileData({ collection: sanitized, doc, req }),
+        ...(sanitized.hooks?.beforeRead || []),
+      ],
+    }
   }
 
   if (sanitized.auth) {
     sanitized.auth = addDefaultsToAuthConfig(
       typeof sanitized.auth === 'boolean' ? {} : sanitized.auth,
     )
+
+    if (sanitized.auth.refreshTokens && !sanitized.auth.useSessions) {
+      throw new Error(
+        `Collection "${sanitized.slug}": auth.refreshTokens requires auth.useSessions`,
+      )
+    }
 
     if (!collection?.admin?.useAsTitle) {
       sanitized.admin!.useAsTitle = sanitized.auth.loginWithUsername ? 'username' : 'email'
@@ -418,7 +447,7 @@ export const sanitizeCollection = (
     sanitized.admin!.pagination!.limits = collection.admin.pagination.limits
   }
 
-  for (const operation of ['create', 'delete', 'read', 'unlock', 'update'] as const) {
+  for (const operation of ['create', 'delete', 'read', 'unlock', 'update', 'validate'] as const) {
     sanitized.access![operation] = withBaseAccess({
       slug: sanitized.slug,
       access: sanitized.access?.[operation],
@@ -449,14 +478,25 @@ export const sanitizeCollection = (
       : readVersionsWithBaseAccess
   }
 
-  validateUseAsTitle(sanitized)
-
   const sanitizedConfig = sanitized as SanitizedCollectionConfig
 
   sanitizedConfig.joins = joins
   sanitizedConfig.polymorphicJoins = polymorphicJoins
 
   sanitizedConfig.flattenedFields = flattenAllFields({ fields: sanitizedConfig.fields })
+
+  validateUseAsTitle(sanitized)
+  validateUseAsThumbnail({ config: sanitizedConfig })
+
+  if (!sanitizedConfig.admin.useAsThumbnail) {
+    const uploadField = sanitizedConfig.flattenedFields.find(
+      (field) => fieldAffectsData(field) && field.type === 'upload',
+    )
+
+    if (uploadField && fieldAffectsData(uploadField)) {
+      sanitizedConfig.admin.useAsThumbnail = uploadField.name
+    }
+  }
 
   sanitizedConfig.sanitizedIndexes = sanitizeCompoundIndexes({
     fields: sanitizedConfig.flattenedFields,
