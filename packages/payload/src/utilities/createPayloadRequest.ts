@@ -1,4 +1,4 @@
-import type { Payload, RequestContext, TypedLocale, User } from '../index.js'
+import type { Payload, RequestContext, TypedFallbackLocale, User } from '../index.js'
 import type { PayloadRequest } from '../types/index.js'
 
 import { getDataLoader } from '../collections/dataloader.js'
@@ -88,12 +88,12 @@ const attachFakeURLProperties = (req: Partial<PayloadRequest>, urlSuffix?: strin
 export type CreatePayloadRequestArgs = {
   context?: RequestContext
   depth?: number
-  fallbackLocale?: false | TypedLocale
+  fallbackLocale?: TypedFallbackLocale
   locale?: string
   payload: Payload
   req?: Partial<PayloadRequest>
   urlSuffix?: string
-  user?: User
+  user?: null | User
 }
 
 type CreatePayloadRequest = (args: CreatePayloadRequestArgs) => Promise<PayloadRequest>
@@ -104,7 +104,7 @@ export const createPayloadRequest: CreatePayloadRequest = async ({
   fallbackLocale,
   locale: localeArg,
   payload,
-  req = {} as PayloadRequest,
+  req = {},
   urlSuffix,
   user,
 }): Promise<PayloadRequest> => {
@@ -140,7 +140,7 @@ export const createPayloadRequest: CreatePayloadRequest = async ({
   req.payload = payload
   req.i18n = i18n
   req.t = i18n.t
-  req.user = user || req?.user || null
+  req.user = user === undefined ? (req?.user ?? null) : user
 
   // Ensure user.collection is set for auth-related access control
   // TODO (4.0): Instead of silently falling back, throw an error if user.collection is missing
